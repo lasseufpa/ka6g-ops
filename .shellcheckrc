@@ -1,0 +1,9 @@
+# shellcheck configuration for the ops scripts.
+#
+# SC1091 ("Not following: <file>") fires because the scripts source their
+# siblings via a runtime ${SCRIPT_DIR} path, which shellcheck cannot resolve
+# statically. The files do exist at runtime, and CI/dev runs `shellcheck -x`
+# from this directory, which resolves them where it can.
+#
+# Only this one check is disabled; everything else stays enabled.
+disable=SC1091

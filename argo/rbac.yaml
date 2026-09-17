@@ -1,0 +1,147 @@
+# RBAC for the ka6g ops workflows.
+#
+# Model: least privilege, namespace-scoped only. No ClusterRole, no
+# cluster-admin, no wildcards.
+#
+#   argo/ka6g-ops          the ServiceAccount workflows run as
+#   tp-net/ka6g-ops        transport, 5G core, RAN
+#   ricplt/ka6g-ops        near-RT RIC platform
+#   ricxapp/ka6g-ops       RIC xApps
+#
+# The Argo-specific permission a workflow ServiceAccount additionally needs
+# (create/patch workflowtaskresults.argoproj.io in the workflow namespace) is
+# NOT granted here: it is added by the argo-workflows chart, because
+# argo/values.yaml sets
+#
+#     workflow.rbac.create: true
+#     workflow.serviceAccount.create: false
+#     workflow.serviceAccount.name: ka6g-ops
+#
+# so the chart creates a Role/RoleBinding for this exact SA. Without it every
+# step fails with:
+#   workflowtaskresults.argoproj.io is forbidden: User
+#   "system:serviceaccount:argo:ka6g-ops" cannot create resource "workflowtaskresults"
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ka6g-ops
+  namespace: argo
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: tp-net
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  # Read state and logs to produce gate verdicts.
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  # `kubectl rollout restart` works by patching the pod template, so `patch` on
+  # deployments/statefulsets is the only write verb needed. No create, no
+  # update, no delete of workloads.
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, patch]
+  # Last-resort pod bounce for the "stuck in a bad state" case.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: tp-net
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: ricplt
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, patch]
+  # The gate scripts exec `redis-cli` into the dbaas pod to inspect the SDL.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: ricplt
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: ricxapp
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  # xApps are deployed by dms_cli, not by a plain Deployment — on a fresh
+  # install this Role may match nothing, which is fine.
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: ricxapp
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo

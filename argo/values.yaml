@@ -1,0 +1,86 @@
+# Values for the community `argo/argo-workflows` Helm chart.
+#
+# The chart/app version is pinned in install.sh, not here — see the README for
+# why (chart 2.0.5, one patch behind latest, on the current 4.1.x line).
+#
+# Check compatibility before upgrading:
+#   helm show chart argo/argo-workflows --version <v> | grep -i kubeversion
+
+# ---------------------------------------------------------------------------
+# Scope: the workflow controller manages only the `argo` namespace.
+#
+# This is the least-privilege option: the controller gets Roles instead of
+# ClusterRoles and runs with --namespaced. Our CronWorkflow and
+# WorkflowTemplate live in argo, so this costs us nothing. The step pods
+# reach into tp-net/ricplt/ricxapp using the ka6g-ops Roles from rbac.yaml —
+# NOT with the controller's permissions.
+#
+# Do not also set controller.workflowNamespaces: the chart documents it as
+# valid only when singleNamespace is false.
+# ---------------------------------------------------------------------------
+singleNamespace: true
+
+# ---------------------------------------------------------------------------
+# CRDs.
+#
+# Full CRDs are the chart 2.x default: ~11MB of real OpenAPI schemas, too large
+# for Helm's release Secret, so they are applied by a pre-install/pre-upgrade
+# hook Job running quay.io/argoproj/argo-workflows-crdinstaller. The CRDs
+# travel inside that image, so no GitHub egress is required — useful on nodes
+# with restricted internet.
+#
+# keep: true means `helm uninstall` leaves the CRDs behind. On a scratch
+# testbed that is exactly what you want (you don't lose Workflow history); for
+# a truly clean slate, delete them by hand. See the README runbook note.
+#
+# If the hook Job is a problem in your environment, set `full: false` to use
+# the minified CRDs instead (smaller, but almost no validation).
+# ---------------------------------------------------------------------------
+crds:
+  install: true
+  full: true
+  keep: true
+
+# ---------------------------------------------------------------------------
+# Workflow ServiceAccount.
+#
+# We own the SA (rbac.yaml creates it with the cross-namespace Roles); the
+# chart only adds the Argo-specific `workflowtaskresults` permission to it.
+# Hence create: false + name: ka6g-ops + rbac.create: true.
+# ---------------------------------------------------------------------------
+workflow:
+  serviceAccount:
+    create: false
+    name: ka6g-ops
+  rbac:
+    create: true
+
+controller:
+  # Init-less pod layout is BETA and needs the ImageVolume feature gate on the
+  # apiserver and all kubelets: beta in Kubernetes 1.33-1.35, enabled by
+  # default only from 1.36. This cluster is 1.35.x, so enabling this would make
+  # workflow pod creation fail. Leave it off.
+  initlessPod:
+    enabled: false
+
+  # Workflow objects are disposable; keep the controller's memory footprint
+  # small on a testbed.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+server:
+  # authModes defaults to [server]: the API trusts any client that can reach
+  # it. That is acceptable here because the server is only reachable by
+  # port-forward (no Ingress is configured below). If you ever expose it,
+  # switch to sso.
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

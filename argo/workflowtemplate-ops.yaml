@@ -1,0 +1,333 @@
+# The reusable ka6g ops workflows.
+#
+# Four templates, with one rule that makes the whole thing readable:
+#
+#   gate            one check. NEVER fails the workflow — it reports a verdict
+#                   as an output parameter. This is what branching reads.
+#   wait            the same check under retryStrategy. This is the "sometimes I
+#                   have to wait for it to work" mechanism: no sleep loops in
+#                   bash. Marks the step failed on exhaustion (continueOn, so
+#                   the flow still reaches assert-healthy).
+#   remediate       runs remediate.sh --auto, which re-derives the verdict from
+#                   live state and acts (owner first, then cachers). NEVER fails
+#                   the workflow.
+#   assert-healthy  the ONLY step allowed to fail the workflow.
+#
+# Consequence: a red workflow means "still unhealthy after remediation — needs a
+# human". Ignore the intermediate step colours; only assert-healthy decides.
+#
+# Scripts are invoked as `bash /scripts/x.sh` rather than executed directly, so
+# a missing exec bit on the ConfigMap mount can never break a step.
+#
+# Apply with:  kubectl -n argo apply -f workflowtemplate-ops.yaml
+# Lint with:   argo lint workflowtemplate-ops.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: ka6g-ops
+  namespace: argo
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+spec:
+  serviceAccountName: ka6g-ops
+  entrypoint: reconcile
+
+  # A stuck loop is worse than no loop. 30 min is generous for 4 gates + waits.
+  activeDeadlineSeconds: 1800
+  ttlStrategy:
+    secondsAfterCompletion: 3600
+  podGC:
+    strategy: OnPodCompletion
+
+  arguments:
+    parameters:
+      # Must match the tag pushed by image/build.sh.
+      - name: image
+        value: 10.10.61.41:32000/ka6g-ops:0.1.0
+      # Report-only until the gates have been validated on a healthy testbed.
+      # This is the safety catch: remediate.sh writes nothing while it is true.
+      - name: dryRun
+        value: "true"
+      # Circuit breaker: refuse to restart a target restarted less than this
+      # many seconds ago, so a persistent fault degrades to "reported" instead
+      # of a flap loop.
+      - name: cooldown
+        value: "300"
+      # ---------------------------------------------------------------------
+      # gnbGate — controls whether the gNB/core steps run at all.
+      #
+      # DEFAULT OFF, deliberately. The gNB is under active development (the O1
+      # adapter integration), so its failure modes are not yet stable: the
+      # patterns in lib.sh that recognise "N2 attached", "E2 accepted" and
+      # "failed to start" were written against a build that does not work yet.
+      #
+      # A detector that drives remediation must be built against a known-good
+      # baseline. Until the adaptation settles, enable this only for manual
+      # runs, and run `scripts/verify-gnb.sh` by hand to read its diagnosis.
+      #
+      # The RIC and xApp gates are NOT affected: their signals were verified
+      # against the live testbed and are safe to act on.
+      # ---------------------------------------------------------------------
+      - name: gnbGate
+        value: "false"
+
+  templates:
+
+    # -----------------------------------------------------------------------
+    # reconcile — check, fix if needed, wait for it to come back, then assert.
+    #
+    # The order matters and is the whole point of this repository:
+    #   RIC internals  → (fix) → gNB → (fix) → xApp → assert
+    #
+    # The RIC comes first because a broken RIC is what makes the gNB's E2 look
+    # fine while the node is invisible to the xApp. The gNB is checked after,
+    # and verify-gnb.sh itself escalates to the RIC when the RIC is the broken
+    # party, so we never bounce the gNB for a RIC fault.
+    # -----------------------------------------------------------------------
+    - name: reconcile
+      steps:
+        # --- 1. RIC internal health (independent of any gNB) ---------------
+        - - name: check-ric
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-ric.sh}
+
+        - - name: fix-ric
+            template: remediate
+            when: "{{steps.check-ric.outputs.parameters.verdict}} != healthy"
+
+        # Do not touch anything downstream until the RIC is back.
+        - - name: settle-ric
+            template: wait
+            when: "{{steps.check-ric.outputs.parameters.verdict}} != healthy"
+            arguments:
+              parameters:
+                - {name: script, value: verify-ric.sh}
+
+        # --- 2. core + gNB (opt-in: see the gnbGate parameter) ----------------
+        - - name: check-gnb
+            template: gate
+            when: "{{workflow.parameters.gnbGate}} == true"
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb.sh}
+
+        - - name: fix-gnb
+            template: remediate
+            # The gnbGate check comes first so this is false whenever the gNB
+            # steps are disabled, regardless of the second clause.
+            when: "{{workflow.parameters.gnbGate}} == true && {{steps.check-gnb.outputs.parameters.verdict}} != healthy"
+
+        - - name: settle-gnb
+            template: wait
+            when: "{{workflow.parameters.gnbGate}} == true && {{steps.check-gnb.outputs.parameters.verdict}} != healthy"
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb.sh}
+
+        # --- 3. transport network (Mininet + ONOS) --------------------------
+        #
+        # The conditionality lives in verify-mininet.sh, not in a `when`
+        # expression: the script decides whether the evidence points at the
+        # transport and returns "skipped" when it does not. Running one short pod
+        # per loop to say "skipped" is cheaper than an Argo expression that
+        # cannot be validated without a live Argo instance, and it means the same
+        # judgement is testable by hand with ./scripts/verify-mininet.sh.
+        #
+        # "skipped" is not a failure: assert-healthy tolerates it but prints it,
+        # so "we did not check" is never confused with "it is fine".
+        - - name: check-mininet
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-mininet.sh}
+
+        - - name: fix-mininet
+            template: remediate
+            when: "{{steps.check-mininet.outputs.parameters.verdict}} != healthy && {{steps.check-mininet.outputs.parameters.verdict}} != skipped"
+
+        # --- 4. xApp (only meaningful once the RIC corroborates the gNB) ----
+        - - name: check-xapp
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-xapp.sh}
+
+        - - name: fix-xapp
+            template: remediate
+            when: "{{steps.check-xapp.outputs.parameters.verdict}} != healthy"
+
+        - - name: settle-xapp
+            template: wait
+            when: "{{steps.check-xapp.outputs.parameters.verdict}} != healthy"
+            arguments:
+              parameters:
+                - {name: script, value: verify-xapp.sh}
+
+        # --- 5. the single decider -----------------------------------------
+        - - name: assert-healthy
+            template: assert-healthy
+
+    # -----------------------------------------------------------------------
+    # gate — run a verify script once, publish the verdict. Never fails.
+    # -----------------------------------------------------------------------
+    - name: gate
+      inputs:
+        parameters:
+          - name: script
+      outputs:
+        parameters:
+          - name: verdict
+            valueFrom:
+              path: /out/verdict
+          - name: detail
+            valueFrom:
+              path: /out/detail
+      container:
+        image: "{{workflow.parameters.image}}"
+        command: [/bin/bash, -c]
+        args:
+          - |
+            # Pre-seed the output so a hard crash still yields a readable verdict
+            # rather than a missing-output error.
+            echo unknown >/out/verdict
+            bash /scripts/{{inputs.parameters.script}} >/out/verdict 2>/tmp/detail
+            rc=$?
+            tail -n 120 /tmp/detail >/out/detail
+            cat /tmp/detail >&2
+            echo "verdict=$(cat /out/verdict) rc=${rc}"
+            # Gates report, they do not fail. assert-healthy decides.
+            exit 0
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts, readOnly: true}
+          - {name: out, mountPath: /out}
+      volumes:
+        - name: scripts
+          configMap:
+            name: ka6g-ops-scripts
+            defaultMode: 0755
+        - name: out
+          emptyDir: {}
+
+    # -----------------------------------------------------------------------
+    # wait — retry until the gate goes green. This IS the "wait a bit until it
+    # is working correctly" step.
+    #
+    # retryPolicy: Always is required: the default only retries infrastructure
+    # failures, not a non-zero exit from the script.
+    #
+    # 12 attempts with backoff 30s..2m is roughly 12-15 minutes.
+    # -----------------------------------------------------------------------
+    - name: wait
+      inputs:
+        parameters:
+          - name: script
+      retryStrategy:
+        limit: "12"
+        retryPolicy: Always
+        backoff:
+          duration: "30s"
+          maxDuration: "2m"
+      # Exhausting the retries must not abort the flow: assert-healthy is what
+      # decides the workflow's fate.
+      continueOn:
+        failed: true
+      container:
+        image: "{{workflow.parameters.image}}"
+        command: [/bin/bash, -c]
+        args:
+          - "bash /scripts/{{inputs.parameters.script}}"
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap:
+            name: ka6g-ops-scripts
+            defaultMode: 0755
+
+    # -----------------------------------------------------------------------
+    # remediate — re-derive the verdict from live state, then act on it.
+    #
+    # --auto rather than the verdict captured by check-*: by the time this step
+    # runs, the earlier verdict may be stale, and --auto also covers the case
+    # where the correct action is "escalate to a different layer than the one
+    # that reported the failure".
+    #
+    # Exit codes from remediate.sh (3 = needs a human, 1 = restart failed) are
+    # deliberately swallowed: assert-healthy is the single decider, so there is
+    # exactly one place that turns state into a red workflow.
+    # -----------------------------------------------------------------------
+    - name: remediate
+      container:
+        image: "{{workflow.parameters.image}}"
+        command: [/bin/bash, -c]
+        args:
+          - |
+            bash /scripts/remediate.sh --auto
+            rc=$?
+            case "$rc" in
+              0) echo "remediation: done" ;;
+              3) echo "remediation: no automated action exists — needs a human" ;;
+              *) echo "remediation: a restart failed (rc=$rc)" ;;
+            esac
+            exit 0
+        env:
+          - name: DRY_RUN
+            value: "{{workflow.parameters.dryRun}}"
+          - name: MIN_RESTART_INTERVAL
+            value: "{{workflow.parameters.cooldown}}"
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap:
+            name: ka6g-ops-scripts
+            defaultMode: 0755
+
+    # -----------------------------------------------------------------------
+    # assert-healthy — the only step that can fail the workflow.
+    #
+    # Checks the verifiable gates only. verify-gnb.sh is included when gnbGate
+    # is enabled, so a disabled gNB gate cannot turn the workflow red.
+    # -----------------------------------------------------------------------
+    - name: assert-healthy
+      container:
+        image: "{{workflow.parameters.image}}"
+        command: [/bin/bash, -c]
+        args:
+          - |
+            rc=0
+            if [ "{{workflow.parameters.gnbGate}}" = "true" ]; then
+              scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-xapp.sh"
+            else
+              scripts="verify-core.sh verify-ric.sh verify-xapp.sh"
+              echo "note: gNB gate is disabled (gnbGate=false) — the gNB is not"
+              echo "      being asserted while the O1 adaptation is in progress"
+            fi
+            scripts="$scripts verify-mininet.sh"
+            for s in $scripts; do
+              v=$(bash "/scripts/$s") || true
+              [ -n "$v" ] || v=unknown
+              printf '%-20s %s\n' "$s" "$v"
+              # skipped means the check did not apply. Not a failure, but always
+              # printed so it cannot be mistaken for a pass.
+              case "$v" in
+                healthy|skipped) ;;
+                *) rc=1 ;;
+              esac
+            done
+            if [ "$rc" -ne 0 ]; then
+              echo
+              echo "STILL UNHEALTHY after remediation — this needs a human."
+              echo "The first non-healthy gate above names the layer;"
+              echo "see state-ownership.md for the restart rule."
+            fi
+            exit "$rc"
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap:
+            name: ka6g-ops-scripts
+            defaultMode: 0755

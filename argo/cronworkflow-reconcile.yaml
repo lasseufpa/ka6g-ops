@@ -1,0 +1,45 @@
+# The reconcile loop.
+#
+# Apply with:  kubectl -n argo apply -f cronworkflow-reconcile.yaml
+#
+# SHIPS IN REPORT-ONLY MODE. The arguments below override the WorkflowTemplate
+# defaults, so the loop can be observed safely before it is allowed to act.
+# To enable acting, edit dryRun to "false" HERE and re-apply — deliberately a
+# file edit rather than a `kubectl patch`, so the change is reviewable in Git
+# and cannot be lost on the next re-apply.
+#
+# Validate the gates by hand first:
+#     ops/scripts/verify-all.sh
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ka6g-reconcile
+  namespace: argo
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+spec:
+  schedule: "*/2 * * * *"
+  timezone: "Etc/UTC"
+
+  # Essential: without this, a slow loop can overlap the next one and two
+  # remediators can fight over the same deployment.
+  concurrencyPolicy: Forbid
+
+  # If the controller was down, do not try to catch up on missed runs.
+  startingDeadlineSeconds: 30
+
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
+  workflowSpec:
+    workflowTemplateRef:
+      name: ka6g-ops
+    arguments:
+      parameters:
+        - name: dryRun
+          # === THE SWITCH ===
+          # "true"  = report only. Remediation is logged, nothing is restarted.
+          # "false" = restarts are performed (still rate-limited by `cooldown`).
+          value: "true"
+        - name: cooldown
+          value: "300"

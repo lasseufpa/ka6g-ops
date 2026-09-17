@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Run every gate locally, in dependency order, and print a summary.
+#
+# This is the "week 1" tool: run it by hand on a healthy testbed to confirm the
+# gates agree with reality, and on a broken one to see whether the first failing
+# gate matches what you would have concluded by reading logs.
+#
+# Usage:
+#   ./verify-all.sh              # summary table, exit 1 if anything is unhealthy
+#   PROBE=1 ./verify-all.sh      # also dump raw API responses and log matches
+#
+# Not used by the Workflow — the loop runs gates as separate steps so each one
+# gets its own pod, logs and retry policy.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=verify-core.sh
+. "${SCRIPT_DIR}/verify-core.sh"
+# shellcheck source=verify-gnb.sh
+. "${SCRIPT_DIR}/verify-gnb.sh"
+# shellcheck source=verify-ric.sh
+. "${SCRIPT_DIR}/verify-ric.sh"
+# shellcheck source=verify-mininet.sh
+. "${SCRIPT_DIR}/verify-mininet.sh"
+# shellcheck source=verify-xapp.sh
+. "${SCRIPT_DIR}/verify-xapp.sh"
+
+rc=0
+declare -a NAMES=() RESULTS=()
+
+# "skipped" is neither a pass nor a failure: it means the check did not apply.
+# It is shown explicitly so it can never be mistaken for a healthy result.
+record() {
+    NAMES+=("$1"); RESULTS+=("$2")
+    case "$2" in
+        "$V_HEALTHY"|"$V_SKIPPED") ;;
+        *) rc=1 ;;
+    esac
+}
+
+echo "=== ka6g-testbed gate summary ===" >&2
+echo "namespaces: tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP" >&2
+echo >&2
+
+record "core"        "$(core_gate)"
+record "gnb"         "$(gnb_gate)"
+record "ric"         "$(ric_gate)"
+record "mininet"     "$(mininet_gate)"
+record "xapp"        "$(xapp_gate)"
+
+echo >&2
+echo "gate      verdict" >&2
+echo "--------  ----------------" >&2
+for i in "${!NAMES[@]}"; do
+    printf '%-8s  %s\n' "${NAMES[$i]}" "${RESULTS[$i]}" >&2
+done
+echo >&2
+echo "(skipped = the check did not apply, e.g. no emulated transport in direct mode)" >&2
+echo >&2
+
+if [ "$rc" -ne 0 ]; then
+    echo "first failing gate is the one to act on; see state-ownership.md" >&2
+fi
+exit "$rc"

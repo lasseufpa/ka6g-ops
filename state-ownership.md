@@ -1,0 +1,100 @@
+# State ownership and the restart rule
+
+The ordering of restarts in this testbed is not a convention. It falls out of
+**which component owns which piece of state, and who caches it**.
+
+> **The restart order is the inverse of the state-ownership order.**
+>
+> Restarting a component that *owns* state invalidates every component that
+> *caches* that state. So restarting an owner implies restarting its cachers —
+> and the cachers must go **after** the owner, so they re-read the fresh state.
+
+## The table
+
+| Component | Owns this state | Caches state from | Restarting it invalidates |
+| --- | --- | --- | --- |
+| `tp-net/onos`, `tp-net/mininet` | transport topology, OVS flows | — | gNB and core reachability |
+| `tp-net/open5gs` (AMF, UPF, …) | UE context, NGAP/GTP-U sessions, N2/N3 reachability | — | gNB N2 attach, UE sessions |
+| `ricplt-e2term` | **SCTP associations to E2 nodes** | — | every connected E2 node is dropped at the RIC |
+| `ricplt-e2mgr` | **the E2 node registry** (in-memory) | `e2term` (via RMR) | the node list seen by `submgr`, `rtmgr` |
+| `ricplt-dbaas` (SDL/Redis) | **the SDL** — where the xApp reads E2 node state | `e2mgr` writes into it | every xApp reading the SDL |
+| `ricplt-submgr` | E2 subscriptions | `e2mgr` / SDL | xApp subscriptions |
+| `tp-net/ocudu-gnb` | its N2/E2 associations, radio state | core (N2), RIC (E2) | — (leaf) |
+| `ricxapp/hw-python` | its subscription bookkeeping | SDL | — (leaf) |
+
+Leaves are `ocudu-gnb` and the xApp: nothing caches *their* state, so restarting
+a leaf never cascades.
+
+## The chain, and where it breaks
+
+```
+gNB --SCTP 36422--> e2term --RMR rte|1080--> e2mgr --SDL write--> dbaas
+                                                                   │
+                              xApp <-- sdlGetNodeBList (CONNECTED) ─┘
+                                └-- POST /ric/v1/subscriptions --> submgr
+```
+
+Each hop fails independently. In particular the RMR routes live in **ConfigMap
+data** (`rte|1080|e2mgr.rmr.ricplt:4561` in `ric-dep/helm/e2mgr/templates/configmap.yaml`),
+so a stale ConfigMap plus a restarted pod yields a broken internal path with
+**every probe green**.
+
+### The scenario this repo exists for
+
+The gNB logs "E2 connected" (SCTP up, E2 Setup Request sent) while the RIC has
+not registered the node, because `e2term` → `e2mgr`, or `e2mgr` → SDL, is
+broken. The xApp's reconciliation loop polls `sdlGetNodeBList()` every 30 s,
+finds nothing, and silently subscribes to nothing.
+
+Sequencing that fixes it:
+
+```
+1. fix the RIC internals
+2. restart the gNB          ← the RIC forgot it; its cached belief is stale
+3. verify the RIC sees it
+4. only then start the xApp
+```
+
+## Disagreement matrix
+
+Checked in order; the **first failing gate** determines the action.
+(`1` = gNB, `2` = e2mgr, `3` = SDL, `4` = submgr.)
+
+| 1 gNB | 2 e2mgr | 3 SDL | 4 submgr | Verdict → action |
+| --- | --- | --- | --- | --- |
+| ✅ | ❌ | — | — | `gate:e2mgr` → restart `e2term`, `e2mgr`, **then gNB** |
+| ✅ | ✅ | ❌ | — | `gate:sdl` → restart `dbaas`, `e2mgr`, **then gNB** |
+| ✅ | ✅ | ✅ | ❌ | `gate:submgr` → restart `submgr`, then xApp |
+| ✅ | ✅ | ✅ | ✅ | `gate:xapp*` → restart the xApp only |
+| ❌ | — | — | — | `gate:gnb-*` / `gate:core-*` → gNB or core; **do not touch the RIC** |
+| pod absent | — | — | — | `gate:deps` → report only, never auto-remediate |
+
+Fail-fast on the **highest** layer first — the opposite of debugging
+bottom-up from whichever log you happened to read.
+
+## Where this is implemented
+
+* `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-xapp.sh`
+  — produce the gates above.
+* `scripts/remediate.sh` — the executable form of the matrix. **This file is the
+  source of truth** for the actual cascade; the table above is documentation.
+  If they disagree, the script wins — fix the table.
+
+## The transport network
+
+The emulated transport (`mininet` + `onos-onos`) owns the *path* between the RAN
+and the core: OVS flow state and the topology built at pod start.
+
+Its gate (`verify-mininet.sh`) is deliberately conditional — it runs only when
+the failure pattern points at the transport, which is "the gNB cannot attach
+while its container is healthy and the core is Running". Unlike the other gates
+it is never auto-remediated, because the topology is re-created from a hostPath
+tree on the worker at pod start.
+
+## Adding a component
+
+1. Add its row here: what it owns, what it caches, who it invalidates.
+2. Teach a verify script to produce a `gate:<name>` token for it.
+3. Add a `case` arm in `remediate.sh` listing owner → cachers, in that order.
+4. Add the gate as a step in `argo/workflowtemplate-ops.yaml`, in dependency
+   order, and to the script list in its `assert-healthy` template.
