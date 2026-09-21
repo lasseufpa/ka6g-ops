@@ -14,12 +14,12 @@ The ordering of restarts in this testbed is not a convention. It falls out of
 | Component | Owns this state | Caches state from | Restarting it invalidates |
 | --- | --- | --- | --- |
 | `tp-net/onos`, `tp-net/mininet` | transport topology, OVS flows | — | gNB and core reachability |
-| `tp-net/open5gs` (AMF, UPF, …) | UE context, NGAP/GTP-U sessions, N2/N3 reachability | — | gNB N2 attach, UE sessions |
+| `core/open5gs` (AMF, UPF, …) | UE context, NGAP/GTP-U sessions, N2/N3 reachability | — | gNB N2 attach, UE sessions |
 | `ricplt-e2term` | **SCTP associations to E2 nodes** | — | every connected E2 node is dropped at the RIC |
 | `ricplt-e2mgr` | **the E2 node registry** (in-memory) | `e2term` (via RMR) | the node list seen by `submgr`, `rtmgr` |
 | `ricplt-dbaas` (SDL/Redis) | **the SDL** — where the xApp reads E2 node state | `e2mgr` writes into it | every xApp reading the SDL |
 | `ricplt-submgr` | E2 subscriptions | `e2mgr` / SDL | xApp subscriptions |
-| `tp-net/ocudu-gnb` | its N2/E2 associations, radio state | core (N2), RIC (E2) | — (leaf) |
+| `ran/ocudu-gnb` | its N2/E2 associations, radio state | core (N2), RIC (E2) | — (leaf) |
 | `ricxapp/hw-python` | its subscription bookkeeping | SDL | — (leaf) |
 
 Leaves are `ocudu-gnb` and the xApp: nothing caches *their* state, so restarting
@@ -79,6 +79,14 @@ bottom-up from whichever log you happened to read.
 * `scripts/remediate.sh` — the executable form of the matrix. **This file is the
   source of truth** for the actual cascade; the table above is documentation.
   If they disagree, the script wins — fix the table.
+* `scripts/preflight.sh` — checks that the stack can perform every action in the
+  matrix (per-action `auth can-i` as the step ServiceAccount) before anyone flips
+  `DRY_RUN`. A permission gap is invisible until it matters.
+
+Each action is limited by a per-target attempt budget (`MAX_ATTEMPTS` restarts
+within `ATTEMPT_WINDOW`, recorded on the resource itself). A restart that has
+failed three times has failed for a reason a fourth will not fix, so the
+remediator stops and reports `needs a human` instead of flapping.
 
 ## The transport network
 

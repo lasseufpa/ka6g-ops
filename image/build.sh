@@ -32,7 +32,7 @@ cat <<EOF
 
 Done: ${FULL}
 
-If you changed the tag, update `image` in argo/workflowtemplate-ops.yaml:
+If you changed the tag, update the 'image' parameter in argo/workflowtemplate-ops.yaml:
     parameters:
       - name: image
         value: ${FULL}

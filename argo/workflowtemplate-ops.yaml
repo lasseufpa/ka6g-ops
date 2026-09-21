@@ -6,8 +6,9 @@
 #                   as an output parameter. This is what branching reads.
 #   wait            the same check under retryStrategy. This is the "sometimes I
 #                   have to wait for it to work" mechanism: no sleep loops in
-#                   bash. Marks the step failed on exhaustion (continueOn, so
-#                   the flow still reaches assert-healthy).
+#                   bash. Marks the step failed on exhaustion; every step that
+#                   uses it sets `continueOn: failed` so the flow still reaches
+#                   assert-healthy.
 #   remediate       runs remediate.sh --auto, which re-derives the verdict from
 #                   live state and acts (owner first, then cachers). NEVER fails
 #                   the workflow.
@@ -32,10 +33,20 @@ spec:
   serviceAccountName: ka6g-ops
   entrypoint: reconcile
 
+  nodeSelector:
+    kubernetes.io/hostname: ka6g-dev-wk01
+
   # A stuck loop is worse than no loop. 30 min is generous for 4 gates + waits.
   activeDeadlineSeconds: 1800
+  # Keep the Workflow OBJECT for days, so the report-only observation period can
+  # actually be reviewed. The per-gate verdicts and their detail survive here as
+  # node output parameters — the POD logs do not, because podGC below deletes the
+  # pods on completion. At the default 3600 the evidence was gone within the
+  # hour, which made "watch it for a few days" impossible to carry out.
   ttlStrategy:
-    secondsAfterCompletion: 3600
+    secondsAfterCompletion: 259200
+  # The pods themselves are still collected immediately: they hold nothing the
+  # Workflow object does not.
   podGC:
     strategy: OnPodCompletion
 
@@ -56,20 +67,28 @@ spec:
       # ---------------------------------------------------------------------
       # gnbGate — controls whether the gNB/core steps run at all.
       #
-      # DEFAULT OFF, deliberately. The gNB is under active development (the O1
-      # adapter integration), so its failure modes are not yet stable: the
-      # patterns in lib.sh that recognise "N2 attached", "E2 accepted" and
-      # "failed to start" were written against a build that does not work yet.
+      # DEFAULT ON since 2026-09-18. The gate was validated against a healthy
+      # testbed and is safe to drive remediation:
       #
-      # A detector that drives remediation must be built against a known-good
-      # baseline. Until the adaptation settles, enable this only for manual
-      # runs, and run `scripts/verify-gnb.sh` by hand to read its diagnosis.
+      #   * The GNB_* patterns were re-derived from the live log rather than
+      #     guessed. The previous E2 pattern could not match the real
+      #     "E2 Setup procedure successful." line, and DID match the weak
+      #     "E2: Connection to Near-RT-RIC ... established" line — so it would
+      #     have declared E2 healthy on SCTP alone, the exact confusion this
+      #     repository exists to prevent.
+      #   * N2/E2 LIVENESS now comes from the SCTP association state, not from
+      #     log scraping. The gNB writes to /var/log/ocudu/gnb.log (~74 GB and
+      #     growing), so `kubectl logs` returns only the metrics table and any
+      #     bounded log window misses the middle of the file.
+      #   * The namespace split (gNB in `ran`, core in `core`) is handled, and
+      #     rbac.yaml grants the step pods access to both — without those two
+      #     Roles the gNB steps pass by hand and fail inside Argo.
       #
-      # The RIC and xApp gates are NOT affected: their signals were verified
-      # against the live testbed and are safe to act on.
+      # Verified by hand with ./scripts/verify-all.sh on 2026-09-18:
+      #   core healthy | gnb healthy | ric healthy | mininet skipped | xapp healthy
       # ---------------------------------------------------------------------
       - name: gnbGate
-        value: "false"
+        value: "true"
 
   templates:
 
@@ -93,14 +112,37 @@ spec:
               parameters:
                 - {name: script, value: verify-ric.sh}
 
+        # NOTE — every `when` below wraps the substituted verdict in single
+        # quotes:
+        #     "'{{...verdict}}' != 'healthy'"   right
+        #     "{{...verdict}} != healthy"       broken on gate:*
+        # Argo substitutes the value and then parses the WHOLE string as a
+        # boolean expression. A verdict token such as `gate:deps` contains a
+        # colon, which is not valid in an unquoted term, so the expression does
+        # not parse and the step errors with:
+        #   failed to resolve references: Expected boolean evaluation for
+        #   'gate:deps != healthy'
+        # Colon-free verdicts (healthy, skipped, unknown) parse fine, so the bug
+        # only appears when a gate actually FAILS — exactly the case where the
+        # remediation is meant to run. Do NOT quote the gnbGate comparison: it
+        # really is a boolean, and 'true' == true would compare a string to a
+        # bool.
         - - name: fix-ric
             template: remediate
-            when: "{{steps.check-ric.outputs.parameters.verdict}} != healthy"
+            when: "'{{steps.check-ric.outputs.parameters.verdict}}' != 'healthy'"
 
         # Do not touch anything downstream until the RIC is back.
         - - name: settle-ric
             template: wait
-            when: "{{steps.check-ric.outputs.parameters.verdict}} != healthy"
+            when: "'{{steps.check-ric.outputs.parameters.verdict}}' != 'healthy'"
+            # continueOn is a WorkflowStep field. Declaring it on the `wait`
+            # template instead makes the WHOLE template fail server-side
+            # validation:
+            #   unknown field "spec.templates[2].continueOn"
+            # Exhausting the retries must not abort the flow — assert-healthy
+            # is what decides the workflow's fate.
+            continueOn:
+              failed: true
             arguments:
               parameters:
                 - {name: script, value: verify-ric.sh}
@@ -117,11 +159,13 @@ spec:
             template: remediate
             # The gnbGate check comes first so this is false whenever the gNB
             # steps are disabled, regardless of the second clause.
-            when: "{{workflow.parameters.gnbGate}} == true && {{steps.check-gnb.outputs.parameters.verdict}} != healthy"
+            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
 
         - - name: settle-gnb
             template: wait
-            when: "{{workflow.parameters.gnbGate}} == true && {{steps.check-gnb.outputs.parameters.verdict}} != healthy"
+            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
+            continueOn:
+              failed: true
             arguments:
               parameters:
                 - {name: script, value: verify-gnb.sh}
@@ -145,7 +189,7 @@ spec:
 
         - - name: fix-mininet
             template: remediate
-            when: "{{steps.check-mininet.outputs.parameters.verdict}} != healthy && {{steps.check-mininet.outputs.parameters.verdict}} != skipped"
+            when: "'{{steps.check-mininet.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-mininet.outputs.parameters.verdict}}' != 'skipped'"
 
         # --- 4. xApp (only meaningful once the RIC corroborates the gNB) ----
         - - name: check-xapp
@@ -156,11 +200,13 @@ spec:
 
         - - name: fix-xapp
             template: remediate
-            when: "{{steps.check-xapp.outputs.parameters.verdict}} != healthy"
+            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
 
         - - name: settle-xapp
             template: wait
-            when: "{{steps.check-xapp.outputs.parameters.verdict}} != healthy"
+            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
+            continueOn:
+              failed: true
             arguments:
               parameters:
                 - {name: script, value: verify-xapp.sh}
@@ -229,10 +275,12 @@ spec:
         backoff:
           duration: "30s"
           maxDuration: "2m"
-      # Exhausting the retries must not abort the flow: assert-healthy is what
-      # decides the workflow's fate.
-      continueOn:
-        failed: true
+      # continueOn is deliberately NOT declared here: it is a WorkflowStep
+      # field, not a Template field. Declaring it on the template makes the
+      # whole WorkflowTemplate fail server-side validation with
+      #   unknown field "spec.templates[N].continueOn"
+      # and the API server rejects the entire object, not just this template.
+      # Each step that uses `wait` sets it instead.
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]

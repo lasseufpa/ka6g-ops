@@ -4,9 +4,17 @@
 # cluster-admin, no wildcards.
 #
 #   argo/ka6g-ops          the ServiceAccount workflows run as
-#   tp-net/ka6g-ops        transport, 5G core, RAN
+#   ran/ka6g-ops           OCUDU gNB
+#   core/ka6g-ops          open5gs (AMF, UPF, ...)
+#   tp-net/ka6g-ops        emulated transport (mininet + ONOS)
 #   ricplt/ka6g-ops        near-RT RIC platform
 #   ricxapp/ka6g-ops       RIC xApps
+#
+# NOTE: the gNB and the core moved to their own namespaces (ran, core) on
+# 2026-09-18. Before that they shared tp-net, so no Roles existed for them —
+# without the two blocks at the end of this file, every gNB/core gate step
+# fails with "forbidden" inside Argo while succeeding when run by hand as a
+# cluster-admin.
 #
 # The Argo-specific permission a workflow ServiceAccount additionally needs
 # (create/patch workflowtaskresults.argoproj.io in the workflow namespace) is
@@ -52,6 +60,16 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [delete]
+  # The transport gate probes the emulated fabric from inside a pod here, and
+  # "kubectl exec deploy/mininet -- ovs-vsctl show" is the documented
+  # diagnostic.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # The NADs describing the emulated fabric live here (nad-mininet, nad-net1..3).
+  - apiGroups: [k8s.cni.cncf.io]
+    resources: [network-attachment-definitions]
+    verbs: [get, list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -145,3 +163,129 @@ subjects:
   - kind: ServiceAccount
     name: ka6g-ops
     namespace: argo
+---
+# --- ran: the OCUDU gNB ----------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: ran
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  # verify-gnb.sh execs into the gNB pod for two read-only reads:
+  #   ss -H -an -A sctp            -> N2/E2 association state
+  #   head/tail /var/log/ocudu/gnb.log -> the real log (stdout has no N2/E2)
+  # Both are reads, but pods/exec is a `create` verb in RBAC terms.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # verify-mininet.sh reads ran/ocudu-gnb-n2 to learn the topology mode and the
+  # gNB's N2/N3 addresses. NADs are namespace-scoped and follow their pods, so
+  # this read cannot be satisfied by the core Role.
+  - apiGroups: [k8s.cni.cncf.io]
+    resources: [network-attachment-definitions]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: ran
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
+# --- core: open5gs ---------------------------------------------------------
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: core
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  # The transport gate pings the gNB from the AMF/UPF pods, and onos_get runs
+  # curl from the AMF pod to reach the ONOS REST API.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # verify-mininet.sh reads core/open5gs-amf-n2 and core/open5gs-upf-n3 for the
+  # core-side addresses, and to check both sides agree on the topology mode.
+  - apiGroups: [k8s.cni.cncf.io]
+    resources: [network-attachment-definitions]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: core
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
+# A STABLE, retrievable token for logging into the web UI.
+#
+# The UI runs with `authModes: [client]` (see argo/values.yaml), so it needs a
+# bearer token — and `kubectl create token` is a poor way to get one, because the
+# result is ~920 characters that you have to copy out of a wrapping terminal.
+# One mangled character and the login fails with no useful error, which is
+# exactly what happened the first time.
+#
+# A Secret of type kubernetes.io/service-account-token is populated once by the
+# controller with a NON-EXPIRING token for the named ServiceAccount, so the same
+# token can be fetched at any time (or written to a file and copied from an
+# editor, which does not wrap):
+#
+#   kubectl -n argo get secret ka6g-ui-token -o jsonpath='{.data.token}' | base64 -d
+#
+# The manifest holds no secret material — the cluster fills in .data.token.
+# argo-workflows-server is the right identity for the UI: the chart's Role gives
+# it workflow/cronworkflow/workflowtemplate access in `argo` plus pods and logs,
+# and nothing outside `argo`. Do NOT point this at ka6g-ops, which cannot even
+# read a workflow and would make the UI come up empty.
+#
+# Deleting this Secret revokes the token.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ka6g-ui-token
+  namespace: argo
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+  annotations:
+    kubernetes.io/service-account.name: argo-workflows-server
+type: kubernetes.io/service-account-token

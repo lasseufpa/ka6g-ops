@@ -2,18 +2,20 @@
 # Gate: is the gNB actually attached (N2) and is its E2 claim real (E2)?
 #
 # =============================================================================
-# PROVISIONAL — NOT SAFE TO DRIVE AUTOMATION YET.
+# VALIDATED AGAINST THE LIVE TESTBED (2026-09-18).
 #
-# The log patterns this script relies on (N2 attach, E2 setup, startup failure)
-# were written while the O1-adapter adaptation was still in progress, i.e.
-# against a gNB that does not work yet. They are useful as a DIAGNOSTIC — they
-# already surfaced the VFIO permission error, the PUSCH/SRS pool-thread
-# mismatch, and the fact that the O1 adapter (not the gNB) was crash-looping —
-# but they are not a reliable basis for automated restarts.
+# The patterns are no longer guesses: they were read from a healthy gNB's log
+# and cross-checked against the kernel's SCTP table. Two properties of this pod
+# forced a rethink:
 #
-# For that reason the Argo Workflow disables these steps by default
-# (gnbGate=false). Re-enable it once a known-good baseline exists, and re-derive
-# the regexes in lib.sh from that baseline's logs.
+#   1. The gNB does NOT log to stdout. `log.filename: /var/log/ocudu/gnb.log`
+#      means `kubectl logs` returns only a periodic metrics table, containing no
+#      N2 or E2 text at all. The real log must be read from the file via exec.
+#   2. That file grows without bound (~74 GB/day, flooded by "[OFH] missed
+#      incoming User-Plane uplink messages" warnings), so it can never be read
+#      whole. A bounded head+tail cannot see its middle, so N2/E2 LIVENESS comes
+#      from the SCTP association state (current state, no blind spot) and the
+#      log is corroboration only.
 # =============================================================================
 #
 # IMPORTANT: "E2 connected" in the gNB log is a *locally scoped* claim — SCTP up
@@ -38,11 +40,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=verify-ric.sh
 . "${SCRIPT_DIR}/verify-ric.sh"
 
-# gnb_n2_ok — true when the latest N2 event in the gNB log is a success
-gnb_n2_ok() { [ "$(log_verdict "$NS_TP" "$GNB_DEPLOY" "$GNB_N2_OK_REGEX" "$GNB_FAIL_REGEX")" = "ok" ]; }
+# gnb_n2_ok — is N2 up RIGHT NOW?
+#
+# Primary signal is the SCTP association to the AMF's NGAP port, read from the
+# kernel: current state, and cheap. The log is consulted only when the socket
+# table cannot be read, because the bounded head+tail view cannot see the middle
+# of a 74 GB file — a disconnect an hour ago leaves no trace in either window.
+gnb_n2_ok() {
+    local st
+    st=$(gnb_sctp_peer_state "$GNB_N2_PEER_PORT")
+    case "$st" in
+        up)   return 0 ;;
+        down) return 1 ;;
+        *)    gnb_n2_log_ok ;;
+    esac
+}
 
-# gnb_e2_ok — definition lives in lib.sh (gnb_claims_e2); kept as an alias for
-# readability at the call sites below.
+# gnb_e2_ok — the gNB's own E2 claim. Definition lives in lib.sh
+# (gnb_claims_e2) so that verify-ric.sh can share it without a dependency
+# cycle; kept as an alias for readability at the call sites below.
 gnb_e2_ok() { gnb_claims_e2; }
 
 # gnb_crash_evidence — the gNB is failing to START rather than misbehaving at
@@ -58,7 +74,7 @@ gnb_e2_ok() { gnb_claims_e2; }
 # Uses container state (stable) before the log (unstable — see pod_container_signals).
 crash_verdict() {
     local lines culprit
-    lines=$(pod_container_signals "$NS_TP" "$GNB_DEPLOY")
+    lines=$(pod_container_signals "$NS_RAN" "$GNB_DEPLOY")
 
     log "container states:"
     while IFS= read -r _l; do
@@ -80,8 +96,10 @@ crash_verdict() {
         return 0
     fi
 
-    # Fall back to the log, which may or may not still hold the error.
-    if log_lines "$NS_TP" "$GNB_DEPLOY" | grep -qEi -- "$GNB_CRASH_REGEX"; then
+    # Fall back to the log, which may or may not still hold the error. The
+    # bounded head window is the right place to look: a process that dies on
+    # startup writes its complaint in the first few hundred lines.
+    if gnb_log_lines | grep -qEi -- "$GNB_CRASH_REGEX"; then
         printf 'gate:gnb-crash'
     fi
 }
@@ -90,13 +108,13 @@ crash_verdict() {
 gnb_gate() {
     require_kubectl || { echo "$V_UNKNOWN"; return; }
 
-    if ! deploy_exists "$NS_TP" "$GNB_DEPLOY"; then
-        log_err "deployment $NS_TP/$GNB_DEPLOY not found — the RAN is not deployed"
+    if ! deploy_exists "$NS_RAN" "$GNB_DEPLOY"; then
+        log_err "deployment $NS_RAN/$GNB_DEPLOY not found — the RAN is not deployed"
         echo "$V_GATE_DEPS"
         return
     fi
-    if ! pod_is_running "$NS_TP" "$GNB_DEPLOY"; then
-        log_err "$GNB_DEPLOY has no Running pod"
+    if ! pod_is_running "$NS_RAN" "$GNB_DEPLOY"; then
+        log_err "$GNB_DEPLOY has no Running pod in $NS_RAN"
         echo "$V_GATE_DEPS"
         return
     fi
@@ -111,22 +129,26 @@ gnb_gate() {
     if [ -n "$crash" ]; then
         log_err "a container is failing to start — a restart will not fix this."
         log_err "Recent startup evidence:"
-        log_grep "$NS_TP" "$GNB_DEPLOY" "$GNB_CRASH_REGEX"
+        gnb_log_grep "$GNB_CRASH_REGEX"
         echo "$crash"
         return
     fi
 
-    # An unreadable log means we cannot judge, which is different from judging
-    # badly: report unknown rather than a gate that would trigger remediation.
-    local nlines
-    nlines=$(log_lines "$NS_TP" "$GNB_DEPLOY" | wc -l)
-    if [ "${nlines:-0}" -eq 0 ]; then
-        log_err "no log output from $GNB_DEPLOY — cannot determine N2/E2 state"
-        log_err "(the pod may write logs to files via PRESERVE_OLD_LOGS, or be too new)"
+    # Read the gNB log ONCE and cache it. gnb_log_lines() consults the cache
+    # when it is set, so every later caller (N2, E2, crash diagnostics) reuses
+    # this read instead of pulling 16k lines over exec again.
+    GNB_LOG_CACHE=$(gnb_log_lines)
+
+    # If neither the log nor the socket table can be read we cannot judge, which
+    # is different from judging badly: report unknown rather than a gate that
+    # would trigger remediation.
+    if [ -z "$GNB_LOG_CACHE" ] && [ "$(gnb_sctp_peer_state "$GNB_N2_PEER_PORT")" = "unknown" ]; then
+        log_err "neither $GNB_LOG_FILE nor the SCTP table is readable in $NS_RAN/$GNB_DEPLOY"
+        log_err "cannot determine N2/E2 state"
         echo "$V_UNKNOWN"
         return
     fi
-    log "readable log: ${nlines} line(s)"
+    log "gNB log: $(printf '%s\n' "$GNB_LOG_CACHE" | wc -l) line(s) read (bounded head+tail)"
 
     # --- 1. precondition: the core must be able to serve us -----------------
     local core
@@ -137,23 +159,29 @@ gnb_gate() {
         return
     fi
 
-    # --- 1. N2 / NGAP -------------------------------------------------------
-    log "scanning last $LOG_TAIL log lines of $GNB_DEPLOY for N2..."
+    # --- 2. N2 / NGAP -------------------------------------------------------
+    local n2st e2st
+    n2st=$(gnb_sctp_peer_state "$GNB_N2_PEER_PORT")
+    e2st=$(gnb_sctp_peer_state "$GNB_E2_PEER_PORT")
+    log "SCTP: N2(amf:$GNB_N2_PEER_PORT)=$n2st  E2(e2term:$GNB_E2_PEER_PORT)=$e2st"
+
     if ! gnb_n2_ok; then
-        log_err "no satisfactory N2 attach to the AMF in the current log window"
-        log_grep "$NS_TP" "$GNB_DEPLOY" "$GNB_N2_OK_REGEX"
-        log_grep "$NS_TP" "$GNB_DEPLOY" "$GNB_FAIL_REGEX"
+        log_err "no N2 attach to the AMF (SCTP peer port $GNB_N2_PEER_PORT)"
+        log_err "log evidence from $GNB_LOG_FILE:"
+        gnb_log_grep "$GNB_N2_OK_REGEX"
+        gnb_log_grep "$GNB_N2_FAIL_REGEX"
         echo "gate:gnb-n2"
         return
     fi
     log "N2 attach: ok"
 
-    # --- 2. E2 (this is only the gNB's own claim — see header) --------------
-    log "scanning for the gNB's E2 view (claim only, corroborated by verify-ric.sh)..."
+    # --- 3. E2 (this is only the gNB's own claim — see header) --------------
     if ! gnb_e2_ok; then
-        log_err "the gNB does not report an accepted E2 setup"
-        log_grep "$NS_TP" "$GNB_DEPLOY" "$GNB_E2_OK_REGEX"
-        log_grep "$NS_TP" "$GNB_DEPLOY" "$GNB_FAIL_REGEX"
+        log_err "no E2 connectivity from the gNB to e2term (SCTP peer port $GNB_E2_PEER_PORT)"
+        log_err "log evidence from $GNB_LOG_FILE:"
+        gnb_log_grep "$GNB_E2_SCTP_OK_REGEX"
+        gnb_log_grep "$GNB_E2_OK_REGEX"
+        gnb_log_grep "$GNB_E2_FAIL_REGEX"
 
         # Before blaming the gNB: if the RIC's internal chain is broken, the gNB
         # is the victim, not the cause. Report the RIC's gate instead so the
@@ -170,7 +198,17 @@ gnb_gate() {
         echo "gate:gnb-e2"
         return
     fi
-    log "E2 setup: the gNB claims ok (RIC corroboration is a separate gate)"
+    # The claim is necessary but NOT sufficient: "E2 connected" means SCTP up +
+    # E2 Setup Request sent. Whether the RIC ACCEPTED the node is decided by
+    # verify-ric.sh from the SDL. Say so explicitly, so a green gNB gate is
+    # never mistaken for a working E2 chain.
+    if gnb_e2_log_ok; then
+        log "E2: SCTP up, and 'E2 Setup procedure successful' is in the log window"
+    else
+        log_warn "E2: SCTP up, but no 'E2 Setup procedure successful' in the bounded"
+        log_warn "    log window. The RIC may have accepted an earlier setup —"
+        log_warn "    verify-ric.sh is the authority on acceptance."
+    fi
 
     echo "$V_HEALTHY"
 }

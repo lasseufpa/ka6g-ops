@@ -73,10 +73,55 @@ controller:
       memory: 512Mi
 
 server:
-  # authModes defaults to [server]: the API trusts any client that can reach
-  # it. That is acceptable here because the server is only reachable by
-  # port-forward (no Ingress is configured below). If you ever expose it,
-  # switch to sso.
+  # -------------------------------------------------------------------------
+  # Reachability: a NodePort, not a port-forward.
+  #
+  # The UI is a browser page; keeping a port-forward alive in order to look at it
+  # is not workable. 32746 is the chart's own commented-out example and sits
+  # inside the default 30000-32767 NodePort range, so it stays predictable. A
+  # NodePort is served on EVERY node's IP:
+  #     http://10.10.61.41:32746     (ka6g-dev-cp00)
+  #     http://10.10.61.69:32746     (ka6g-dev-wk01)
+  # -------------------------------------------------------------------------
+  serviceType: NodePort
+  serviceNodePort: 32746
+
+  # -------------------------------------------------------------------------
+  # Authentication — not a detail, because of what this API can DO.
+  #
+  # server.authModes: [] (the chart default) resolves to [server], where the API
+  # trusts any client that can reach it and acts with the SERVER's own
+  # permissions. That was acceptable while the only route in was a port-forward.
+  # It is not acceptable behind a NodePort: a client that can reach the API can
+  # SUBMIT WORKFLOWS, and a workflow runs an arbitrary image as an arbitrary
+  # serviceAccountName — including ka6g-ops, which may patch deployments and exec
+  # into pods across ran/core/tp-net/ricplt/ricxapp. Anonymous access to the API
+  # would therefore mean anonymous ability to restart the testbed.
+  #
+  # [client] requires a bearer token on every request and enforces THAT identity's
+  # Kubernetes RBAC. Log in by pasting a token into the UI:
+  #
+  #   kubectl -n argo create token argo-workflows-server --duration=24h
+  #
+  # argo-workflows-server is the right identity for the UI: the chart's Role for
+  # it grants get/list/watch/create/patch/delete on workflows, workflowtemplates
+  # and cronworkflows in `argo`, plus pods and pods/log — and nothing outside
+  # `argo`.
+  #
+  # NOT ka6g-ops: it holds only workflowtaskresults and cannot even read a
+  # workflow, so in client mode the UI would come up empty or 403.
+  #
+  # `sso` (an OIDC provider) would remove the token step; see the chart README.
+  # To deliberately leave it open on a trusted network: authModes: [server].
+  #
+  # Verify which one you actually got, either way:
+  #   curl -s -o /dev/null -w '%{http_code}\n' \
+  #     http://10.10.61.41:32746/api/v1/workflows/argo
+  #   401 = a token is required;  200 = anyone on the network can drive the API
+  # -------------------------------------------------------------------------
+  authModes:
+    - client
+
   replicas: 1
   resources:
     requests:

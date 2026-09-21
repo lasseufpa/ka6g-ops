@@ -17,9 +17,17 @@
 #   gate:mininet-deps           the mininet or ONOS pods are not running
 #   gate:mininet-onos           ONOS sees no switch, or a link is not ACTIVE
 #   gate:mininet-path           a tested direction loses packets
-#   gate:mininet-vantage        a direction could not be tested at all
-#                               (container not exec-able) — a broken
-#                               MEASUREMENT, never reported as packet loss
+#   gate:mininet-vantage        no measurement could be made at all — neither
+#                               the gNB-originated probe nor the round trip that
+#                               stands in for it. A broken MEASUREMENT, never
+#                               reported as packet loss.
+#
+# The gNB->core direction deserves a note: the OCUDU image has no `ping`, so it
+# is normally probed only indirectly. That is sound, because an ICMP echo is a
+# ROUND TRIP — the core->gNB request is answered by a reply that crosses
+# gNB->core through the gNB's own routing table. A passing round trip therefore
+# covers both ways, and FORCE=1 on a healthy fabric reports `healthy`, not
+# `gate:mininet-vantage`.
 #   healthy                     applicable, tested, and passing
 #
 # Force the full check regardless of the trigger:
@@ -39,10 +47,13 @@ FORCE="${FORCE:-0}"
 # in flux.
 MININET_TRIGGER_ON_GNB="${MININET_TRIGGER_ON_GNB:-1}"
 
-n2_ip() { printf '%s' "${GNB_N2_IP:-$(first_addr_from_nad "$NAD_GNB_N2")}"; }
-n3_ip() { printf '%s' "${GNB_N3_IP:-$(first_addr_from_nad "$NAD_GNB_N3")}"; }
-amf_ip() { printf '%s' "${AMF_N2_IP:-$(first_addr_from_nad "$NAD_AMF_N2")}"; }
-upf_ip() { printf '%s' "${UPF_N3_IP:-$(first_addr_from_nad "$NAD_UPF_N3")}"; }
+# NOTE the namespaces: NADs are namespace-scoped and follow their pods, so the
+# gNB's are in `ran` and the core's are in `core`. The transport's own NADs stay
+# in `tp-net`.
+n2_ip() { printf '%s' "${GNB_N2_IP:-$(first_addr_from_nad "$NS_RAN" "$NAD_GNB_N2")}"; }
+n3_ip() { printf '%s' "${GNB_N3_IP:-$(first_addr_from_nad "$NS_RAN" "$NAD_GNB_N3")}"; }
+amf_ip() { printf '%s' "${AMF_N2_IP:-$(first_addr_from_nad "$NS_CORE" "$NAD_AMF_N2")}"; }
+upf_ip() { printf '%s' "${UPF_N3_IP:-$(first_addr_from_nad "$NS_CORE" "$NAD_UPF_N3")}"; }
 
 # --- does the evidence point at the transport? -----------------------------
 
@@ -50,7 +61,7 @@ upf_ip() { printf '%s' "${UPF_N3_IP:-$(first_addr_from_nad "$NAD_UPF_N3")}"; }
 # start. In that case the gNB gate owns the problem, not this one.
 gnb_is_crashlooping() {
     local lines culprit
-    lines=$(pod_container_signals "$NS_TP" "$GNB_DEPLOY")
+    lines=$(pod_container_signals "$NS_RAN" "$GNB_DEPLOY")
     culprit=$(failing_container "$lines")
     [ -n "$culprit" ]
 }
@@ -59,11 +70,11 @@ transport_suspect() {
     [ "$FORCE" = "1" ] && { log "FORCE=1 — running the transport check regardless"; return 0; }
 
     # The core gate owns a core that is not running.
-    if ! pod_is_running "$NS_TP" "$CORE_AMF"; then
+    if ! pod_is_running "$NS_CORE" "$CORE_AMF"; then
         log "core AMF is not Running — that is the core gate's problem, not the transport's"
         return 1
     fi
-    if ! pod_is_running "$NS_TP" "$GNB_DEPLOY"; then
+    if ! pod_is_running "$NS_RAN" "$GNB_DEPLOY"; then
         log "the gNB pod is not Running — not a transport question"
         return 1
     fi
@@ -76,20 +87,23 @@ transport_suspect() {
 
     if [ "$MININET_TRIGGER_ON_GNB" = "1" ]; then
         local n2
-        n2=$(log_verdict "$NS_TP" "$GNB_DEPLOY" "$GNB_N2_OK_REGEX" "$GNB_FAIL_REGEX")
+        # SCTP state first (current state, no blind spot); the log only when
+        # the socket table cannot be read.
+        n2=$(gnb_sctp_peer_state "$GNB_N2_PEER_PORT")
+        [ "$n2" = "unknown" ] && n2=$(gnb_log_verdict "$GNB_N2_OK_REGEX" "$GNB_N2_FAIL_REGEX")
         case "$n2" in
-            fail)
-                log "the gNB reports no satisfactory N2 attach while its container is"
+            down|fail)
+                log "the gNB has no N2 attach while its container is"
                 log "healthy and the core is Running — the transport network is the"
                 log "prime suspect, so the check is warranted."
                 return 0
                 ;;
-            absent)
-                log "the gNB log is unreadable, so there is no N2 evidence to act on"
+            up|ok)
+                log "the gNB has a satisfactory N2 attach — no transport suspicion"
                 return 1
                 ;;
             *)
-                log "the gNB reports a satisfactory N2 attach — no transport suspicion"
+                log "N2 state could not be determined, so there is no evidence to act on"
                 return 1
                 ;;
         esac
@@ -151,16 +165,24 @@ onos_fabric_ok() {
 # namespace, so a valid vantage point for the pod's interfaces).
 gnb_side_ping() {
     local target="$1" res
-    res=$(pod_ping "$NS_TP" "$GNB_DEPLOY" "$GNB_CONTAINER_NAME" "$target")
+    res=$(pod_ping "$NS_RAN" "$GNB_DEPLOY" "$GNB_CONTAINER_NAME" "$target")
     if [ "$res" = "notest" ]; then
-        log_warn "cannot exec into '$GNB_CONTAINER_NAME'; retrying via '$O1_CONTAINER_NAME' (same netns)"
-        res=$(pod_ping "$NS_TP" "$GNB_DEPLOY" "$O1_CONTAINER_NAME" "$target")
+        # The OCUDU image ships `ip` and `ss` but NOT `ping`, so this vantage
+        # point is normally unavailable. The O1-adapter fallback is kept for the
+        # case where ENABLE_OCUDU_O1=true adds that container (same netns, so a
+        # valid vantage point). With it disabled — the current state — the result
+        # stays "notest", and path_check relies on the round trip instead: a
+        # successful core->gNB echo already carried its REPLY gNB->core through
+        # the gNB's routing table, so the direction is covered, not unverified.
+        log_warn "cannot ping from '$GNB_CONTAINER_NAME' (no ping binary); trying '$O1_CONTAINER_NAME'"
+        res=$(pod_ping "$NS_RAN" "$GNB_DEPLOY" "$O1_CONTAINER_NAME" "$target")
     fi
     printf '%s' "$res"
 }
 
 path_check() {
     local a_n2 u_n3 g_n2 g_n3 failures=0 untested=0 result
+    local rt_n2_ok=0 rt_n3_ok=0
 
     a_n2=$(amf_ip); u_n3=$(upf_ip); g_n2=$(n2_ip); g_n3=$(n3_ip)
 
@@ -178,31 +200,60 @@ path_check() {
     # result from a crashed probe — is a failure or an untested direction. An
     # earlier version matched only "fail"/"notest" and therefore reported a
     # crashed probe as a healthy path.
+    #
+    # These two probes are ROUND TRIPS, and that is what makes the section below
+    # possible: the request crosses core->gNB and the reply crosses gNB->core,
+    # so a pass here already proves that pair of addresses BOTH ways.
     log "direction core -> gNB:"
-    result=$(pod_ping "$NS_TP" "$CORE_AMF" - "$g_n2")
+    result=$(pod_ping "$NS_CORE" "$CORE_AMF" - "$g_n2")
     log "  AMF -> gNB n2 ${g_n2}: ${result:-<no result>}"
     case "$result" in
         ok*) ;;
         fail) failures=$((failures+1)) ;;
         *)    untested=$((untested+1)) ;;
     esac
+    case "$result" in ok*) rt_n2_ok=1 ;; esac
 
-    result=$(pod_ping "$NS_TP" "$CORE_UPF" - "$g_n3")
+    result=$(pod_ping "$NS_CORE" "$CORE_UPF" - "$g_n3")
     log "  UPF -> gNB n3 ${g_n3}: ${result:-<no result>}"
     case "$result" in
         ok*) ;;
         fail) failures=$((failures+1)) ;;
         *)    untested=$((untested+1)) ;;
     esac
+    case "$result" in ok*) rt_n3_ok=1 ;; esac
 
     # --- gNB -> core (vantage: the gNB pod, which may be unexecutable) -----
+    #
+    # The OCUDU image ships no `ping`, so this vantage point usually cannot
+    # measure anything. That is a limitation of the TOOL, not evidence about the
+    # path, and it must not be reported as an unverified fabric.
+    #
+    # It is not assumed away either. An ICMP echo is a ROUND TRIP: the probe
+    # above already sent its request core->gNB and received the reply gNB->core,
+    # through the gNB's own routing table and via the same egress interface a
+    # gNB-originated packet would use. A pass there therefore already covers this
+    # direction, and a gNB-originated echo would only repeat it from a second
+    # source address on that same interface.
+    #
+    # So: use this probe when it works (it is the better evidence), accept the
+    # round trip as covering the direction when the binary is missing, and keep
+    # the direction UNTESTED when the round trip did not pass — the pessimism
+    # stays where it actually protects us.
     log "direction gNB -> core:"
     result=$(gnb_side_ping "$a_n2")
     log "  gNB -> AMF n2 ${a_n2}: ${result:-<no result>}"
     case "$result" in
         ok*) ;;
         fail) failures=$((failures+1)) ;;
-        *)    untested=$((untested+1)) ;;
+        notest)
+            if [ "$rt_n2_ok" = "1" ]; then
+                log "    no ping in the gNB image; covered by the AMF -> gNB round trip above"
+            else
+                untested=$((untested+1))
+            fi
+            ;;
+        *) untested=$((untested+1)) ;;
     esac
 
     result=$(gnb_side_ping "$u_n3")
@@ -210,7 +261,14 @@ path_check() {
     case "$result" in
         ok*) ;;
         fail) failures=$((failures+1)) ;;
-        *)    untested=$((untested+1)) ;;
+        notest)
+            if [ "$rt_n3_ok" = "1" ]; then
+                log "    no ping in the gNB image; covered by the UPF -> gNB round trip above"
+            else
+                untested=$((untested+1))
+            fi
+            ;;
+        *) untested=$((untested+1)) ;;
     esac
 
     if [ "$failures" -gt 0 ]; then
@@ -218,12 +276,12 @@ path_check() {
         return 1
     fi
     if [ "$untested" -gt 0 ]; then
-        log_err "${untested} direction(s) could not be tested (the pod was not exec-able)."
+        log_err "${untested} direction(s) could not be tested at all."
         log_err "This is a broken MEASUREMENT, not proven packet loss — verify by hand:"
-        log_err "  kubectl -n $NS_TP exec deploy/$CORE_AMF -- ping -c2 ${g_n2:-<gnb-n2>}"
+        log_err "  kubectl -n $NS_CORE exec deploy/$CORE_AMF -- ping -c2 ${g_n2:-<gnb-n2>}"
         return 3
     fi
-    log "all four directions pass"
+    log "the emulated path carries traffic both ways on N2 and N3"
     return 0
 }
 
@@ -239,15 +297,22 @@ mininet_gate() {
     fi
 
     # --- mode detection (declarative; no pod needs to be executable) --------
-    local gnb_mode core_mode
-    gnb_mode=$(mininet_mode "$NAD_GNB_N2")
-    core_mode=$(mininet_mode "$NAD_AMF_N2")
+    local gnb_mode core_mode unreadable=0
+    gnb_mode=$(mininet_mode "$NS_RAN" "$NAD_GNB_N2")  || unreadable=1
+    core_mode=$(mininet_mode "$NS_CORE" "$NAD_AMF_N2") || unreadable=1
     log "topology mode: gNB='${gnb_mode:-unknown}' core='${core_mode:-unknown}'"
 
-    if [ -z "$gnb_mode" ] || [ -z "$core_mode" ]; then
-        log_warn "cannot determine the topology mode from the NADs"
-        log_warn "  (looked for $NAD_GNB_N2 and $NAD_AMF_N2 in $NS_TP)"
-        echo "$V_SKIPPED"
+    if [ "$unreadable" = "1" ] || [ -z "$gnb_mode" ] || [ -z "$core_mode" ]; then
+        # NOT `skipped`. skipped means "this check does not apply", and
+        # assert-healthy tolerates it — reporting it here is exactly how the
+        # fabric stayed unverified while the loop looked green. If the topology
+        # cannot be read we cannot tell whether a transport fault is present,
+        # and that is `unknown`.
+        log_err "cannot determine the topology mode from the NADs"
+        log_err "  (looked for $NAD_GNB_N2 in $NS_RAN and $NAD_AMF_N2 in $NS_CORE)"
+        log_err "  if those NADs exist, this step lacks permission to read them —"
+        log_err "  see the net-attach-def rule in argo/rbac.yaml"
+        echo "$V_UNKNOWN"
         return
     fi
 
@@ -283,7 +348,13 @@ mininet_gate() {
     path_check
     case "$?" in
         0) echo "$V_HEALTHY" ;;
-        3) echo "gate:mininet-vantage" ;;
+        # 2 = the endpoints could not be resolved from the NADs; 3 = a
+        # direction could not be tested (the pod was not exec-able). Both are
+        # broken MEASUREMENTS: the fabric was never asked to carry a packet.
+        # Mapping 2 to gate:mininet-path would accuse the transport of dropping
+        # traffic that was never sent — the exact failure mode this gate is
+        # supposed to rule out.
+        2|3) echo "gate:mininet-vantage" ;;
         *) echo "gate:mininet-path" ;;
     esac
 }

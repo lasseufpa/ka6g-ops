@@ -12,17 +12,24 @@
 #   DRY_RUN=false ./remediate.sh gate:sdl     # actually act
 #   ./remediate.sh gate:e2mgr gate:submgr     # several gates in one call
 #   ./remediate.sh --auto                     # determine the verdict, then act
+#   ./remediate.sh --auto --verify            # ... and report whether it worked
+#   ./remediate.sh --reset-budget ns:kind:name
 #
 # Environment:
 #   DRY_RUN                 true (default) | false
 #   MIN_RESTART_INTERVAL    seconds; refuse to restart a target restarted more
-#                           recently than this (default 300). The circuit breaker.
+#                           recently than this (default 300). Flap protection.
+#   MAX_ATTEMPTS            restarts of ONE target per window before giving up
+#                           and handing over to a human (default 3). Persisted on
+#                           the resource, so it survives across runs.
+#   ATTEMPT_WINDOW          seconds; the budget window (default 3600)
 #   ROLLOUT_TIMEOUT         kubectl rollout status timeout (default 300s)
+#   ALLOW_LOCAL_APPLY=1     permit writing from outside the cluster (deliberate)
 #
 # Exit codes:
 #   0  actioned (or, in dry-run, would have actioned) / nothing to do
 #   1  a restart was attempted and failed
-#   3  no automated action exists for this gate — needs a human
+#   3  needs a human: no automated action for this gate, or the budget is spent
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
@@ -76,6 +83,86 @@ may_apply() {
 }
 
 # ---------------------------------------------------------------------------
+# Cross-run attempt budget.
+#
+# MIN_RESTART_INTERVAL stops *simultaneous* flapping but not a slow loop: a
+# fault no restart can fix would still be restarted once per cooldown, forever.
+# For unattended operation that is unacceptable, so each target carries a small
+# durable budget in an annotation on the resource itself:
+#
+#   ka6g-testbed/restart-budget: "<first-attempt-epoch> <count>"
+#
+# After MAX_ATTEMPTS within ATTEMPT_WINDOW the remediator refuses and reports
+# "needs a human" (exit 3). The window resets the budget by itself, so a fault
+# that recurs next week starts clean rather than being blocked forever.
+#
+# Stored on the resource, not in a ConfigMap, for two reasons: it needs no extra
+# RBAC (we already have `patch` on exactly these resources), and it cannot drift
+# out of sync with the thing it describes.
+# ---------------------------------------------------------------------------
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
+ATTEMPT_WINDOW="${ATTEMPT_WINDOW:-3600}"
+BUDGET_ANNOTATION="ka6g-testbed/restart-budget"
+
+budget_read() {  # <ns> <kind> <name> -> "<first> <count>" or empty
+    kubectl -n "$1" get "$2" "$3" \
+        -o jsonpath="{.metadata.annotations['ka6g-testbed/restart-budget']}" 2>/dev/null
+}
+
+budget_write() {  # <ns> <kind> <name> <first> <count>
+    kubectl -n "$1" annotate --overwrite "$2/$3" \
+        "${BUDGET_ANNOTATION}=$4 $5" >/dev/null 2>&1
+}
+
+# budget_check <ns> <kind> <name> — prints "<first> <next-count>"; returns 1
+# when the budget is spent.
+budget_check() {
+    local ns="$1" kind="$2" name="$3" raw first=0 count=0 now
+    now=$(date +%s)
+    raw=$(budget_read "$ns" "$kind" "$name")
+    if [ -n "$raw" ]; then
+        first="${raw%% *}"; count="${raw##* }"
+        case "$first" in ''|*[!0-9]*) first=0 ;; esac
+        case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    fi
+    if [ "$first" -eq 0 ] || [ $(( now - first )) -gt "$ATTEMPT_WINDOW" ]; then
+        first=$now
+        count=0
+    fi
+    if [ "$count" -ge "$MAX_ATTEMPTS" ]; then
+        log_err "$ns/$kind/$name: attempt budget spent (${count}/${MAX_ATTEMPTS} within $(( now - first ))s)"
+        log_err "Restarting it has not fixed the fault ${count} times; a ${MAX_ATTEMPTS}th will not either."
+        log_err "Fix the cause, then: $0 --reset-budget $ns:$kind:$name"
+        return 1
+    fi
+    printf '%s %s' "$first" "$(( count + 1 ))"
+}
+
+# reset_budget <ns:kind:name> — clear the annotation after a human has fixed the
+# underlying cause, so the loop may try again.
+reset_budget() {
+    local spec="$1" resolved ns kind name
+    resolved=$(resolve_target "$spec") || { log_err "--reset-budget: target '$spec' not found"; return 1; }
+    ns="${resolved%%:*}"; resolved="${resolved#*:}"
+    kind="${resolved%%:*}"; name="${resolved#*:}"
+
+    if [ "$DRY_RUN" = "true" ]; then
+        log "[DRY-RUN] would clear the attempt budget on $ns/$kind/$name"
+        return 0
+    fi
+    if ! may_apply; then
+        log_err "REFUSING to write outside the cluster (see may_apply)"
+        return 1
+    fi
+    if kubectl -n "$ns" annotate "$kind/$name" "${BUDGET_ANNOTATION}-" >/dev/null 2>&1; then
+        log "attempt budget cleared for $ns/$kind/$name"
+    else
+        log "no attempt budget was set on $ns/$kind/$name"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Target resolution: "ns:kind:name" where name may be a substring.
 # RIC deployment names are release-name dependent, so discovery is required.
 # ---------------------------------------------------------------------------
@@ -116,7 +203,7 @@ resolve_target() {
 
 # restart_target <ns:kind:name>
 restart_target() {
-    local spec="$1" resolved ns kind name jsonpath ts epoch now age
+    local spec="$1" resolved ns kind name jsonpath ts epoch now age budget bfirst bcount
 
     resolved=$(resolve_target "$spec") || return 0   # absent target is not fatal
     ns="${resolved%%:*}"; resolved="${resolved#*:}"
@@ -136,8 +223,20 @@ restart_target() {
         fi
     fi
 
+    # --- attempt budget: has restarting this already been tried, and failed? -
+    # Checked here rather than only at the cooldown, because the cooldown cannot
+    # see ACROSS RUNS. It only stops flapping *within* one pass, and now that the
+    # loop runs every 10 minutes every run clears a 5-minute cooldown anyway: with
+    # no budget, a persistent fault would be restarted again on every single pass,
+    # politely, forever. The budget is what makes "it did not work" a state the
+    # system can reach.
+    if ! budget=$(budget_check "$ns" "$kind" "$name"); then
+        return 3
+    fi
+    bfirst="${budget%% *}"; bcount="${budget##* }"
+
     if [ "$DRY_RUN" = "true" ]; then
-        log "[DRY-RUN] would restart $ns/$kind/$name"
+        log "[DRY-RUN] would restart $ns/$kind/$name (attempt ${bcount}/${MAX_ATTEMPTS} in this window)"
         return 0
     fi
 
@@ -149,7 +248,11 @@ restart_target() {
         return 1
     fi
 
-    log "restarting $ns/$kind/$name"
+    log "restarting $ns/$kind/$name (attempt ${bcount}/${MAX_ATTEMPTS})"
+    # Recorded BEFORE acting: if the restart hangs or the pod dies part-way
+    # through, the attempt still counts, so a hanging restart cannot loop
+    # forever either.
+    budget_write "$ns" "$kind" "$name" "$bfirst" "$bcount"
     if ! kubectl -n "$ns" rollout restart "$kind/$name" >&2; then
         log_err "rollout restart failed for $ns/$kind/$name"
         return 1
@@ -162,15 +265,24 @@ restart_target() {
     return 0
 }
 
-# run <target>... — restart in order, stop the cascade on the first failure
+# run <target>... — restart in order, stop the cascade on the first failure.
+#
+# Exit codes are propagated meaningfully: 3 means "a human is needed" (the
+# budget is spent) and must not be reported as a plain restart failure, because
+# the caller treats those very differently.
 run() {
-    local t
+    local t rc
     for t in "$@"; do
-        if ! restart_target "$t"; then
-            _rc=$EXIT_FAILED
-            log_err "cascade aborted at '$t'"
-            return 1
-        fi
+        restart_target "$t"; rc=$?
+        case "$rc" in
+            0) ;;
+            3) _rc=$EXIT_NEEDS_HUMAN
+               log_err "budget spent at '$t' — stopping the cascade and handing over to a human"
+               return 1 ;;
+            *) _rc=$EXIT_FAILED
+               log_err "cascade aborted at '$t'"
+               return 1 ;;
+        esac
     done
     return 0
 }
@@ -187,7 +299,7 @@ remediate() {
             log "gate '$1': e2term/e2mgr own E2 state -> restart owner, then the gNB (cacher)"
             run "$NS_RICPLT:deploy:e2term" \
                 "$NS_RICPLT:deploy:e2mgr" \
-                "$NS_TP:deploy:$GNB_DEPLOY"
+                "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
         # SDL is where the xApp reads node state from. dbaas owns it, e2mgr
@@ -196,7 +308,7 @@ remediate() {
             log "gate '$1': dbaas owns the SDL -> restart dbaas, e2mgr, then the gNB"
             run "$NS_RICPLT:sts:dbaas" \
                 "$NS_RICPLT:deploy:e2mgr" \
-                "$NS_TP:deploy:$GNB_DEPLOY"
+                "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
         gate:submgr)
@@ -208,7 +320,7 @@ remediate() {
         # --- leaves: never cascade -------------------------------------------
         gate:gnb|gate:gnb-n2|gate:gnb-e2)
             log "gate '$1': gNB is a leaf (nobody caches its state) -> restart the gNB only"
-            run "$NS_TP:deploy:$GNB_DEPLOY"
+            run "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
         gate:xapp|gate:xapp-sub)
@@ -221,9 +333,9 @@ remediate() {
         # NG setup afterwards.
         gate:core-n2)
             log "gate '$1': core -> restart AMF and UPF, then the gNB (NGAP is gone)"
-            run "$NS_TP:deploy:$CORE_AMF" \
-                "$NS_TP:deploy:$CORE_UPF" \
-                "$NS_TP:deploy:$GNB_DEPLOY"
+            run "$NS_CORE:deploy:$CORE_AMF" \
+                "$NS_CORE:deploy:$CORE_UPF" \
+                "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
         # --- transport network (Mininet + ONOS) ------------------------------
@@ -325,21 +437,78 @@ auto_gate() {
     printf '%s' "$V_HEALTHY"
 }
 
+usage() {
+    cat >&2 <<'EOF'
+ka6g remediate — apply the restart cascade for a gate verdict
+
+Usage:
+  ./remediate.sh <gate-token>...          act on the given verdicts
+  ./remediate.sh --auto                   determine the verdict, then act
+  ./remediate.sh --auto --verify          ... and report whether it was fixed
+  ./remediate.sh --reset-budget <ns:kind:name>
+  ./remediate.sh --help
+
+Environment:
+  DRY_RUN               true (default) | false
+  MIN_RESTART_INTERVAL  s; do not restart a target restarted more recently (300)
+  MAX_ATTEMPTS          restarts of one target per window before giving up (3)
+  ATTEMPT_WINDOW        s; the budget window (3600)
+  ROLLOUT_TIMEOUT       kubectl rollout status timeout (300s)
+  ALLOW_LOCAL_APPLY=1   permit writing from outside the cluster (deliberate)
+
+Exit codes: 0 ok | 1 a restart failed | 3 needs a human (no action, or budget spent)
+EOF
+}
+
 main() {
-    if [ "$#" -eq 0 ]; then
-        log_err "usage: $0 <gate-token> [<gate-token>...]"
-        log_err "       $0 --auto            # determine the verdict, then act"
+    local do_verify=0
+    local gates=()
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --auto)
+                gates=(--auto); shift ;;
+            --verify)
+                do_verify=1; shift ;;
+            --reset-budget)
+                shift
+                if [ "$#" -eq 0 ]; then
+                    log_err "--reset-budget needs a target: ns:kind:name"
+                    exit $EXIT_NEEDS_HUMAN
+                fi
+                reset_budget "$1"
+                exit "$?" ;;
+            --help|-h)
+                usage; exit 0 ;;
+            -*)
+                log_err "unknown option '$1'"
+                usage
+                exit $EXIT_NEEDS_HUMAN ;;
+            *)
+                gates+=("$1"); shift ;;
+        esac
+    done
+
+    if [ "${#gates[@]}" -eq 0 ]; then
+        usage
         exit $EXIT_NEEDS_HUMAN
     fi
 
-    log "=== ka6g remediate === DRY_RUN=$DRY_RUN MIN_RESTART_INTERVAL=${MIN_RESTART_INTERVAL}s"
+    log "=== ka6g remediate === DRY_RUN=$DRY_RUN MIN_RESTART_INTERVAL=${MIN_RESTART_INTERVAL}s MAX_ATTEMPTS=${MAX_ATTEMPTS}/${ATTEMPT_WINDOW}s"
     if [ "$DRY_RUN" = "true" ]; then
         log "report-only mode: nothing will be restarted. Set DRY_RUN=false to act."
     fi
 
-    local gates=("$@")
+    # Snapshot the verdict before acting, so --verify reports the transition
+    # rather than only the final state (which cannot tell "it worked" from
+    # "it was already fine").
+    local before=""
+    if [ "$do_verify" = "1" ]; then
+        before=$(auto_gate)
+        log "--verify: state before = $before"
+    fi
 
-    if [ "$1" = "--auto" ]; then
+    if [ "${gates[0]}" = "--auto" ]; then
         local v
         v=$(auto_gate)
         log "--auto verdict: $v"
@@ -350,15 +519,30 @@ main() {
         gates=("$v")
     fi
 
-    local gate
+    local gate rc
     for gate in "${gates[@]}"; do
         remediate "$gate"
-        local rc=$?
+        rc=$?
         [ "$rc" -gt "$_rc" ] && _rc=$rc
     done
 
+    # --verify closes the loop. Acting without checking is exactly how a
+    # "recovery" becomes a flap loop. The Argo workflow does this with separate
+    # wait/assert steps; doing it here too means cron and manual use get it.
+    if [ "$do_verify" = "1" ]; then
+        local after
+        after=$(auto_gate)
+        log "--verify: state after  = $after (was ${before:-?})"
+        if [ "$after" = "$V_HEALTHY" ]; then
+            log "the fault is resolved."
+        else
+            log_err "the fault is NOT resolved — the action did not fix it."
+            [ "$_rc" -lt "$EXIT_NEEDS_HUMAN" ] && _rc=$EXIT_NEEDS_HUMAN
+        fi
+    fi
+
     if [ "$_rc" -eq "$EXIT_NEEDS_HUMAN" ]; then
-        log_err "one or more gates have no automated action — a human is needed"
+        log_err "needs a human: no automated action for this gate, or the attempt budget is spent"
     fi
     return "$_rc"
 }

@@ -66,6 +66,8 @@ ops/
 │   ├── verify-mininet.sh           # gate: emulated transport (OVS + ONOS), conditional
 │   ├── verify-xapp.sh              # gate: xApp process + E2 subscription
 │   ├── verify-all.sh               # run every gate locally, print a summary
+│   ├── gate-matrix.sh              # every gate as one diffable line (host vs pod)
+│   ├── preflight.sh                # can this stack actually apply actions? (read-only)
 │   └── remediate.sh                # the disagreement matrix → ordered restarts
 ├── image/
 │   ├── Dockerfile                  # step image: bash, kubectl, curl, jq + scripts
@@ -107,7 +109,7 @@ gate:mininet-mode     # gNB and core NADs disagree about the topology
 gate:mininet-deps     # the mininet or ONOS pods are not running
 gate:mininet-onos     # ONOS sees no switch, or a link is not ACTIVE
 gate:mininet-path     # the emulated fabric is not carrying packets
-gate:mininet-vantage  # a direction could not be measured (pod not exec-able)
+gate:mininet-vantage  # nothing could be measured at all (see the round-trip note)
 
 unknown          # the verdict could not be determined (never triggers action)
 skipped          # the check did not apply (never a failure, always printed)
@@ -143,8 +145,16 @@ cd ops
 #    The reconcile loop is opt-in so you can observe it before it can act.
 INSTALL_CRON=true ./argo/install.sh
 
-# 4. One loop, now, by hand:
-argo -n argo submit --from cronwf/ka6g-reconcile --watch
+# 4. One loop, now, by hand. The `argo` CLI is NOT installed on this cluster,
+#    so this is the kubectl equivalent of `argo submit --from cronwf/...`:
+kubectl -n argo create -f - <<'YAML'
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata: {generateName: ka6g-once-, namespace: argo}
+spec:
+  workflowTemplateRef: {name: ka6g-ops}
+  arguments: {parameters: [{name: dryRun, value: "true"}]}
+YAML
 ```
 
 Refreshing the scripts needs no image rebuild — the ConfigMap is re-read by each
@@ -155,15 +165,162 @@ kubectl -n argo create configmap ka6g-ops-scripts \
     --from-file=ops/scripts/ --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-Useful commands:
+Useful commands (the `argo` CLI is **not** installed on this cluster, so these
+are the `kubectl` equivalents):
 
 ```bash
-argo -n argo list                                       # run history
-argo -n argo logs -n argo @latest check-ric             # one step's log
-kubectl -n argo get pods                                # one pod per step
-kubectl -n argo port-forward svc/argo-workflows-server 2746:2746   # the UI
-./argo/install.sh UNINSTALL=true                        # remove ka6g objects
+kubectl -n argo get wf                                   # run history
+kubectl -n argo get wf --no-headers | wc -l              # how many are retained
+kubectl -n argo logs -l workflows.argoproj.io/workflow=<wf> -c main --tail=20
+kubectl -n argo get pods                                 # one pod per step
+kubectl -n argo get cronworkflow ka6g-reconcile -o yaml  # the loop's live spec
+
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://10.10.61.41:32746/api/v1/workflows/argo         # the UI, see below
 ```
+
+### Reinstall and upgrade
+
+`install.sh` is `helm upgrade --install` plus the ka6g objects, so it is
+idempotent: re-running it **is** the upgrade path, and it is how a `values.yaml`
+change (the NodePort, the auth mode, resources) gets applied.
+
+```bash
+INSTALL_CRON=true ./argo/install.sh    # re-applies everything, keeps the loop
+
+# or the engine alone, when only argo/values.yaml changed:
+helm -n argo upgrade argo-workflows argo/argo-workflows \
+    --version 2.0.5 --values argo/values.yaml --wait --timeout 10m
+```
+
+The switch is an **environment variable**. `./argo/install.sh UNINSTALL=true`
+passes a positional argument the script never reads, so it would quietly
+*install* instead of uninstalling — always lead with `UNINSTALL=true ./argo/install.sh`.
+
+### Uninstall — three levels, on purpose
+
+Taking the loop away is safe and reversible; taking the engine away takes the
+history with it. They are separate commands rather than one flag, so the
+destructive step can never be a typo.
+
+```bash
+# 1. the ka6g objects only: RBAC, scripts ConfigMap, WorkflowTemplate,
+#    CronWorkflow. The engine keeps running and Workflow history is untouched.
+UNINSTALL=true ./argo/install.sh
+
+# 2. the engine too: controller, server, ServiceAccounts, its Roles/RoleBindings.
+#    The CRDs SURVIVE — argo/values.yaml sets crds.keep: true — so your Workflow
+#    history is still there when you install again.
+helm -n argo uninstall argo-workflows
+
+# 3. the CRDs as well. THIS DESTROYS WORKFLOW HISTORY. Clean slate only.
+kubectl get crd -o name | grep argoproj.io | xargs -r kubectl delete
+
+# 4. the namespace, for a truly blank slate. Takes the ka6g-ops SA with it.
+kubectl delete namespace argo
+```
+
+Three things are not cluster objects and survive every level above:
+
+- the step image in the local registry (`10.10.61.41:32000/ka6g-ops:0.1.0`);
+- the CRDs, until you do step 3;
+- **the restart budgets.** `remediate.sh` writes `ka6g-testbed/restart-budget` as
+  an annotation on the deployment it restarted, and those live in `ran` /
+  `core` / `ricplt` / `ricxapp` — not in `argo`. Reinstall the whole stack and a
+  target that had already spent its attempts is *still* refused, which reads like
+  the remediator being broken. Free one with:
+  `./scripts/remediate.sh --reset-budget ran:deployment:ocudu-gnb`
+
+### The web UI
+
+The UI is a NodePort rather than a port-forward: a browser page you must keep a
+`kubectl port-forward` alive to look at is not workable. `argo/values.yaml` sets
+
+```yaml
+server:
+  serviceType: NodePort
+  serviceNodePort: 32746
+  authModes: [client]
+```
+
+and a NodePort is served on **every** node's IP:
+
+```
+http://10.10.61.41:32746      # ka6g-dev-cp00
+http://10.10.61.69:32746      # ka6g-dev-wk01
+```
+
+It will ask for a token. **That is deliberate.** The chart default
+(`authModes: []`) resolves to `[server]`, where the API trusts anyone who can
+reach it and acts with the *server's* permissions. Behind a port-forward that was
+acceptable. Behind a NodePort it is not, because a client that can reach this API
+can **submit a workflow** — and a workflow runs an arbitrary image as an arbitrary
+`serviceAccountName`, including `ka6g-ops`, which may `patch` deployments and
+`exec` into pods across `ran`/`core`/`tp-net`/`ricplt`/`ricxapp`. Anonymous API
+access would mean anonymous ability to restart the testbed.
+
+Log in by pasting the token into the box on the login page — **including the
+`Bearer ` prefix**. That prefix is mandatory, and its absence fails in the most
+confusing way possible:
+
+> The UI stores whatever you paste **verbatim** in a cookie named
+> `authorization`, and sends **no `Authorization` header at all** — it authenticates
+> purely through that cookie. The server parses the cookie as a complete
+> authorization value, so it has to read `authorization=Bearer <token>`.
+> Paste the bare token and every API call returns
+> `401 {"code":16,"message":"token not valid"}`, the SPA quietly redirects back
+> to `/login`, and **the UI reports nothing at all** — it just "updates".
+> Verified both ways against the running server:
+>
+> | cookie value | result |
+> | --- | --- |
+> | `authorization=<token>` | `401`, bounced back to `/login` |
+> | `authorization=Bearer <token>` | `200`, workflow list renders, zero 4xx |
+
+The stack ships a non-expiring token for this, and the command below writes it in
+the ready-to-paste form, prefix included — so neither the prefix nor a wrapping
+terminal can be the problem:
+
+```bash
+kubectl -n argo get secret ka6g-ui-token -o jsonpath='{.data.token}' | base64 -d \
+  | sed 's/^/Bearer /' > ~/ka6g-argo-ui-token-PASTE-THIS.txt
+```
+
+Copy that file's single line out of an **editor**, not a terminal: 900+ characters
+through a wrapping terminal is the other way this fails, and it fails the same
+silent way. One paste per browser; deleting the Secret revokes the token, and the
+login page's **Logout** link clears a value that has gone bad.
+
+`argo-workflows-server` is the right identity for the UI: the chart's Role grants
+it exactly `get/list/watch/create/patch/delete` on workflows, workflowtemplates
+and cronworkflows in `argo`, plus pods and pods/log — and nothing outside `argo`.
+It is *not* `ka6g-ops`, which holds only `workflowtaskresults` and cannot even
+read a workflow; as a UI identity that comes up empty, or 403:
+
+```
+$ kubectl -n argo create token ka6g-ops --duration=10m       # the wrong SA
+$ curl -H "Authorization: Bearer <that token>" \
+       http://10.10.61.41:32746/api/v1/workflows/argo
+{"code":7,"message":"Permission denied, you are not allowed to list workflows
+in namespace \"argo\"."}
+```
+
+If a bad token ever gets stored, the login page's **Logout** link clears it —
+paste a bad one and every later attempt looks like it fails.
+
+Check which mode you actually got, instead of trusting this page:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://10.10.61.41:32746/api/v1/workflows/argo
+# 401 = a token is required   (authModes: [client])
+# 200 = anyone on the network can drive the API (authModes: [server])
+```
+
+To leave it open on a network you trust, set `authModes: [server]` and re-apply.
+`sso` removes the token step if you ever have an OIDC provider; see the chart's
+own README. The NodePort port comes from `server.serviceNodePort` — change it
+(30000-32767) if 32746 is taken.
 
 ### RBAC model
 
@@ -173,8 +330,8 @@ only — `get/list/watch` on pods and logs, `patch` on deployments/statefulsets
 
 `argo/values.yaml` sets `singleNamespace: true`, so the workflow controller is
 scoped to `argo` with Roles instead of ClusterRoles. The step pods reach into
-`tp-net` / `ricplt` / `ricxapp` using `ka6g-ops`'s per-namespace Roles; the
-controller never needs those permissions.
+`ran` (gNB), `core` (open5gs) and `tp-net` / `ricplt` / `ricxapp` using
+`ka6g-ops`'s per-namespace Roles; the controller never needs those permissions.
 
 `workflow.rbac.create: true` with `workflow.serviceAccount.name: ka6g-ops`
 makes the chart add the Argo-specific `workflowtaskresults` permission to our
@@ -189,7 +346,7 @@ workflowtaskresults.argoproj.io is forbidden: User
 
 ## The loop
 
-`cronworkflow-reconcile.yaml` runs every 2 minutes (`concurrencyPolicy: Forbid`,
+`cronworkflow-reconcile.yaml` runs every 10 minutes (`concurrencyPolicy: Forbid`,
 so two loops can never fight):
 
 ```
@@ -281,7 +438,7 @@ answer could plausibly explain a failure you are already seeing.
 | `gate:mininet-deps` | The `mininet` or `onos-onos` pod is not Running |
 | `gate:mininet-onos` | ONOS reports no available switch, or a link is not `ACTIVE` |
 | `gate:mininet-path` | A direction that was tested loses packets |
-| `gate:mininet-vantage` | A direction **could not be measured** — see below |
+| `gate:mininet-vantage` | Neither the gNB probe nor the round trip standing in for it could run — see below |
 
 A transport fault is a plausible explanation for *a gNB that cannot attach while
 the core is healthy*, and for nothing else. So the trigger is: mininet mode on
@@ -321,21 +478,47 @@ The measured RTT is itself evidence: on this testbed the N2 path costs ~95 ms an
 the N3 path ~15 ms, which is the emulated network's injected latency. A `0.1 ms`
 result would mean the traffic shortcut past Mininet.
 
-### `gate:mininet-vantage` is a real limitation, not a bug
+The first two are sufficient on their own, because each is a *round trip* and so
+exercises both directions of its address pair. The last two are extra measurements
+that the gNB pod can usually not perform at all — see the next section.
+
+### The gNB→core direction is covered by the round trip
 
 The `ocudu-gnb` container has no `ping`, and during the O1 work it is not always
 exec-able; the `ocudu-o1-adapter` container shares the pod's network namespace and
-is used as a fallback, but it crash-loops. When a direction cannot be measured
-the gate says so instead of guessing:
+is used as a fallback, but it crash-loops. The gNB→core direction is therefore
+normally probed **indirectly** — and that is sound, not a workaround:
+
+> An ICMP echo is a **round trip**. `AMF -> gNB n2` sends its request core→gNB and
+> receives the reply **gNB→core**, through the gNB's own routing table and out the
+> interface a gNB-originated packet would use. A passing round trip already proves
+> that address pair works BOTH ways.
+
+A gNB-originated echo would only repeat that from a second source address on the
+same interface. So when the gNB-side probe is unavailable:
+
+| round trip core→gNB | gNB→core probe | counted as |
+| --- | --- | --- |
+| passes | unavailable | **covered** — logged as such, not treated as untested |
+| fails | unavailable | a failure of that pair |
+| unavailable | unavailable | `gate:mininet-vantage` (genuinely unmeasured) |
+
+On a healthy fabric `FORCE=1 ./scripts/verify-mininet.sh` therefore reports
+`healthy`, both RTTs included as evidence. The pessimism is kept exactly where it
+still protects us: only an explicit `ok` counts as a pass, and a pair whose round
+trip did *not* pass stays unmeasured rather than being assumed fine.
 
 > **A broken measurement must never be reported as packet loss.** An earlier
 > revision of `pod_ping` scored a failed `kubectl exec` as a lost ping and
-> reported a perfectly healthy path as broken.
+> reported a perfectly healthy path as broken. The converse rule applies too: a
+> missing `ping` binary is a limitation of the *tool*, so it is neither reported
+> as a fault nor assumed away — it is replaced by a measurement that does mean
+> something.
 
-In practice this means the gNB→core direction may report `vantage` while the
-core→gNB direction is measured fine. Two ways to close that: add `iputils` to the
-gNB image, or run a prober pod that attaches the same NADs. Both are changes to
-other repos, so neither is done here.
+If you want the direct probe as well, add `iputils` to the gNB image or run a
+prober pod attaching the same NADs. Both are changes to other repos, and both
+would add a *second* measurement of a path already verified rather than new
+coverage.
 
 ### Nothing here is auto-remediated yet
 
@@ -344,6 +527,242 @@ topology is re-created from a `hostPath` tree on the worker at pod start, so a
 blind restart is as likely to make things worse as better. The natural candidate
 to promote first is `gate:mininet-path` → restart `mininet`, then the gNB — but
 only after you have watched a restart fix it more than once.
+
+## Going live
+
+Everything up to this point *observes*. This section is about the switch that
+makes the stack *act*, and about the rails that make acting safe.
+
+### The four prerequisites
+
+Ask the stack itself rather than reading this list:
+
+```bash
+./scripts/preflight.sh          # read-only: kubectl get, auth can-i, registry GETs
+```
+
+It checks the namespaces, that the step image is pullable, that Argo is
+installed, that **the step ServiceAccount can perform every action in the
+matrix**, that the scripts ConfigMap is not stale, and which mode the loop is in.
+Exit 0 means "the stack can act"; non-zero prints the exact blockers.
+
+The same four things, done by hand:
+
+```bash
+# 1. the step image (scripts arrive via the ConfigMap, the image supplies tools)
+./image/build.sh
+
+# 2. Argo Workflows + RBAC + ConfigMap + WorkflowTemplate (cron stays opt-in)
+INSTALL_CRON=true ./argo/install.sh
+
+# 3. confirm, now that everything exists
+./scripts/preflight.sh
+
+# 4. until this changes, nothing is written
+#    argo/cronworkflow-reconcile.yaml -> dryRun: "true"
+```
+
+The RBAC check is not decorative. This testbed has already produced the failure
+it catches: the gNB and core gates worked when run by hand as cluster-admin and
+failed inside Argo with `forbidden`, because after the namespace split the step
+ServiceAccount had no Roles for `ran` or `core`. A permission gap is invisible
+until the moment it matters.
+
+#### A gate can pass by hand and still lie inside the workflow
+
+`auth can-i` asks the right question but never RUNS anything, so it cannot catch
+a gate whose answer depends on *how* kubectl is invoked. Three failures of that
+shape have already happened here, and every one of them was silent:
+
+| What | By hand | Inside a step pod |
+| --- | --- | --- |
+| `ns_exists` used a CLUSTER-scoped `get namespace` | `healthy` | `unknown` — the SA has no ClusterRole |
+| `--request-timeout=<non-zero>` | fine | kubectl loses the API server and dials `localhost:8080` |
+| a NAD read was denied and its error discarded | `skipped` | `skipped` — but for the wrong reason |
+
+The third is the dangerous one. `skipped` is a verdict `assert-healthy`
+*accepts*, so a missing RBAC rule read as "this check does not apply" while the
+emulated fabric went unverified and the loop stayed green.
+
+The question that matters is therefore not "does this gate work" but **"does
+this gate answer the same thing where it will actually run"**. Ask it directly:
+
+```bash
+./scripts/preflight.sh --smoke
+```
+
+`--smoke` runs `gate-matrix.sh` in a real step pod with the real ServiceAccount
+and diffs every verdict against the same script run here; a verdict that differs
+is a blocker. Both sides run the same file, so the list of gates cannot drift
+between them. It creates one short-lived pod in `argo` and deletes it — without
+`--smoke`, preflight stays strictly read-only and says so in a warning.
+
+Two details keep the comparison honest:
+
+- `gate-matrix.sh` includes a forced (`FORCE=1`) transport run. Without it the
+transport gate skips itself whenever nothing points at the fabric, and a broken
+NAD read would look exactly like a healthy fabric.
+- A gate's COST must never scale with data that grows without bound. The gNB gate
+  once read a 22.7 GB log on every call — an O(file) `wc -l` used only to ask
+  whether two line windows overlapped — which took minutes and ran again on
+  every pass of the loop. Deciding that question with a bounded read took it to
+  6 s.
+
+#### `when` must quote a verdict
+
+Verdict tokens contain a colon (`gate:deps`). Argo substitutes the value and then
+parses the whole string as a boolean expression, so an unquoted comparison
+turns into `gate:deps != healthy` and fails to parse:
+
+```
+failed to resolve references: Expected boolean evaluation for 'gate:deps != healthy'
+```
+
+The step errors and the whole workflow dies — but only when a gate actually
+FAILS, which is exactly when the remediation is supposed to run. Colon-free
+verdicts (`healthy`, `skipped`, `unknown`) parse fine either way, so a healthy
+testbed hides this completely. Write:
+
+```yaml
+when: "'{{steps.check-ric.outputs.parameters.verdict}}' != 'healthy'"
+```
+
+Do **not** quote the boolean parameters: `{{workflow.parameters.gnbGate}} == true`
+must stay bare, or `'true' == true` compares a string to a bool. `preflight.sh`
+checks both rules statically, and `kubectl apply --dry-run=server` cannot — it
+takes either form happily.
+
+#### The first install is slow, and helm's default timeout is too short
+
+`quay.io` throughput on this cluster is about **85–110 KB/s** — not a typo, and
+10x worse than it first appears. Measured from the pulls this install actually
+performed:
+
+| Image | Size | Pull time | Throughput |
+| --- | --- | --- | --- |
+| `argo-workflows-crdinstaller` | 22 MB | 3m19s | 111 KB/s |
+| `argocli` (server) | 76 MB | 14m58s | 85 KB/s |
+| `workflow-controller` | 50 MB | 8m53s (23m51s *including waiting*) | 94 KB/s |
+
+Helm's `--wait` default is 5 minutes, so the first `install.sh` reports
+`Error: context deadline exceeded` while the Deployments are still in
+`ContainerCreating`.
+
+**Nothing is broken when this happens.** Helm exits but the kubelet keeps
+pulling, so the install completes on its own. The release is left marked
+`failed`, which a re-run clears:
+
+```bash
+kubectl -n argo rollout status deploy/argo-workflows-workflow-controller --timeout=20m
+kubectl -n argo rollout status deploy/argo-workflows-server --timeout=20m
+INSTALL_CRON=true ./argo/install.sh     # now fast: images are cached
+```
+
+Or avoid the wait entirely with `HELM_WAIT=false ./argo/install.sh`.
+
+**This matters far beyond the install.** Every workflow step pod carries an
+`argoexec` init container from `quay.io`, and that image is **66.8 MB** — about
+**12 minutes at the measured rate** on a node that does not have it cached. Once
+cached, later pods on that node reuse it; but a step pod that lands on a cold
+node pays the whole cost again. For a loop that runs every 10 minutes that is the
+difference between a working remediator and a stalled one.
+
+**How this is handled here: the step pods are pinned to one node.**
+
+`workflowtemplate-ops.yaml` and `cronworkflow-reconcile.yaml` both carry:
+
+```yaml
+nodeSelector:
+  kubernetes.io/hostname: ka6g-dev-wk01
+```
+
+so `argoexec` is pulled once, not once per node. The value is duplicated in both
+files deliberately: whether a `nodeSelector` from a referenced WorkflowTemplate
+is merged into the Workflow the cron creates is not something to bet on, and the
+failure is silent — the pods simply land anywhere.
+
+`ka6g-dev-wk01` was chosen because it already runs the Argo control plane and is
+the only node with an argoproj image cached. It is deliberately **not**:
+
+| Not | Why |
+| --- | --- |
+| `wk05` | the RAN node — the gNB uses CPU pinning and SR-IOV; keep it quiet |
+| `wk00` | already pinned to the privileged Mininet pod |
+| `wk02`, `wk04` | tainted `node.kubernetes.io/unreachable` |
+| `wk07` | tainted `dedicated` |
+| `cp00` | control-plane taint |
+
+Remember that **`nodeSelector` does not override taints**. If this node ever
+picks one up, the step pods stay `Pending`, and `./scripts/preflight.sh` is what
+reports it — it checks that the pinned node exists, is `Ready`, is untainted,
+and has the images cached.
+
+To move the pin, edit **both** files. If the quay.io link stays slow, the better
+long-term fix is to mirror `argocli`, `workflow-controller` and `argoexec` into
+`10.10.61.41:32000` and point `images.registry`/`images.tag` and
+`executor.image.registry` in `argo/values.yaml` at it — that removes the
+dependency for good, at the cost of one more slow download.
+
+### The four rails
+
+| Rail | Default | What it prevents |
+| --- | --- | --- |
+| `DRY_RUN=true` | on | Everything. Nothing is written until you change it. |
+| in-cluster/`ALLOW_LOCAL_APPLY` interlock | on | A `DRY_RUN=false` from a workstation with the wrong kubeconfig context. |
+| `MIN_RESTART_INTERVAL` (300 s) | on | Simultaneous flapping of one target. |
+| `MAX_ATTEMPTS`/`ATTEMPT_WINDOW` (3 per hour) | on | The **slow** loop: a fault no restart can fix would otherwise be restarted every cooldown, forever. |
+
+The attempt budget is the one worth understanding. It is stored on the resource
+itself:
+
+```
+ka6g-testbed/restart-budget: "<first-attempt-epoch> <count>"
+```
+
+so it needs no extra RBAC and cannot drift from the thing it describes. After 3
+attempts within an hour, the remediator refuses and exits **3 = needs a human**
+rather than restarting again. It is written *before* the restart, so a restart
+that hangs still counts. The window resets the budget by itself, so a fault that
+recurs next week starts clean. After you fix the underlying cause:
+
+```bash
+./remediate.sh --reset-budget ran:deploy:ocudu-gnb
+```
+
+### Acting and checking are one loop
+
+Acting without verifying is how a "recovery" becomes a flap loop. In Argo the
+`wait`/`assert-healthy` steps close that loop; for cron or manual use the same
+thing is one command:
+
+```bash
+./remediate.sh --auto --verify
+#   --auto   : determine the verdict from live state, act on the first failure
+#   --verify : re-derive it afterwards and report before/after
+```
+
+Exit codes: `0` resolved or nothing to do, `1` a restart failed, `3` needs a
+human (no automated action for that gate, or the budget is spent).
+
+### Which gates may act, and which will not
+
+| Gate | Action | Why |
+| --- | --- | --- |
+| `gate:gnb-n2`, `gate:gnb-e2` | restart the gNB | Leaf: nobody caches its state. |
+| `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
+| `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
+| `gate:xapp-sub` | restart the xApp | Leaf. |
+| `gate:gnb-crash`, `gate:o1-adapter` | **never** | A restart cannot fix a bad argument or a config mismatch; it would flap. |
+| `gate:deps` | **never** | Nothing is running — a deployment problem, not a hang. |
+| `gate:mininet-*` | **never (yet)** | The topology is rebuilt from a `hostPath` tree at pod start; a blind restart may hurt. Promote `gate:mininet-path` first, after watching it fix things more than once. |
+| `unknown`, `skipped` | **never** | Not a verdict to act on. |
+
+### Going live, in order
+
+1. `./scripts/preflight.sh --smoke` — must exit 0. Plain `preflight.sh` cannot see a gate that answers differently inside a step pod.
+2. `./scripts/remediate.sh --auto` — dry-run. Every line should be `[DRY-RUN] would restart …`. If any action surprises you, fix the matrix, not the observation.
+3. `./scripts/remediate.sh --auto` every 10 min for a few days (cron, or the CronWorkflow left on `dryRun=true`). Compare its reports with what you actually did.
+4. Flip `dryRun` to `"false"` **in the file** and re-apply. Start with one gate if you prefer: leaving the others as `needs a human` is a valid steady state.
 
 ## Rollout plan
 
@@ -354,15 +773,27 @@ only after you have watched a restart fix it more than once.
 | 3 | Turn on the `CronWorkflow` with `DRY_RUN=true`. Compare its reports to what you actually did. |
 | 4 | Flip `DRY_RUN=false` for the one or two gates you have seen succeed repeatedly. Leave the rest report-only. |
 
+**Status 2026-09-18:** weeks 1 and 2 are done — the gates were validated by hand
+against the live testbed, the patterns re-derived from real logs, `gnbGate` is
+on, and the namespace split plus RBAC were corrected. The `CronWorkflow` has
+**not** been installed on the cluster; that remains a separate, deliberate step
+(week 3).
+
 ## Limitations — read before trusting this
 
 ### The O1 adapter and the crash gates
 
-The OCUDU pod runs three containers: `ocudu-gnb`, `ocudu-o1-adapter` and
-`netconf-server`. With `ENABLE_OCUDU_O1=true` the adapter supplies the gNB
-config, so its health and the gNB's health are related but distinct — and the
-adapter crash-looping is an *expected* state while the O1 adaptation is being
-developed, not a runtime fault.
+> **Updated 2026-09-18:** the pod currently runs **one** container,
+> `ocudu-gnb`, with `ENABLE_OCUDU_O1=false`. The `ocudu-o1-adapter` and
+> `netconf-server` containers described below appear only with
+> `ENABLE_OCUDU_O1=true`, so the `gate:o1-adapter` arm and the mininet
+> O1-fallback vantage point are dormant rather than wrong.
+
+With `ENABLE_OCUDU_O1=true` the pod also runs `ocudu-o1-adapter` and
+`netconf-server`. The adapter supplies the gNB config, so its health and the
+ gNB's health are related but distinct — and the adapter crash-looping is an
+*expected* state while the O1 adaptation is being developed, not a runtime
+fault.
 
 The gates therefore separate them deliberately: `gate:o1-adapter` (a sidecar
 will not start) is reported apart from `gate:gnb-crash` (the gNB itself will not
@@ -376,59 +807,104 @@ have scrolled away — which previously made the verdict flicker between
 `gate:gnb-crash` and the auto-remediated `gate:gnb-n2`. That flicker would have
 meant periodically bouncing a container that dies on startup every time.
 
-The practical consequence: **while O1 integration is in flux, leave the
-`CronWorkflow` disabled** (`install.sh` does not create it unless
-`INSTALL_CRON=true`). Run `verify-all.sh` by hand instead — it gives you the same
-verdicts without a loop reporting the same expected failure every 2 minutes.
+The practical consequence: the `CronWorkflow` stays opt-in (`install.sh` does
+not create it unless `INSTALL_CRON=true`) and ships with `dryRun: "true"`.
+Enable the loop only once its report-only output matches what you would have
+done by hand.
 
-### The gNB gate is opt-in (`gnbGate=false`)
+### The gNB gate is enabled and validated (2026-09-18)
 
-The Argo Workflow does **not** run the gNB/core steps by default:
+The Argo Workflow **does** run the gNB/core steps now:
 
 ```yaml
 - name: gnbGate
-  value: "false"     # in argo/workflowtemplate-ops.yaml
+  value: "true"      # in argo/workflowtemplate-ops.yaml
 ```
 
-This is deliberate, and it is the honest position. A detector that drives
-remediation has to be built against a **known-good baseline**; the gNB does not
-have one yet. The `GNB_*` patterns in `lib.sh` were written against a build that
-does not work, so enabling them would mean automating a moving target — and the
-failure modes will change as soon as the adaptation lands.
+It was switched on only after the gate was validated against a healthy testbed
+by hand:
 
-Meanwhile the gNB gate is still valuable *read-only*:
+```
+core      healthy
+gnb       healthy
+ric       healthy
+mininet   skipped
+xapp      healthy
+```
+
+Three things had to change first, and all three were bugs that made the gate
+report *wrongly*, not merely imprecisely:
+
+1. **The E2 pattern was inverted.** It could not match the real accepted-setup
+   line (`E2 Setup procedure successful.`) and *did* match the weak SCTP line
+   (`E2: Connection to Near-RT-RIC on <ip>:36421 established`). Enabling it
+   unchanged would have called E2 healthy on SCTP alone — the exact confusion
+   this repository exists to prevent.
+2. **The fail pattern matched healthy noise.** `timed out` hit UE-level
+   `"RRC Setup Procedure" timed out` warnings, and `E2.*failed` hit
+   `[E2SM-KPM] [E] Failed to pack RIC Indication Message`. Both are routine on a
+   healthy gNB. Because the verdict is "most recent event wins", a line-5833 RRC
+   timeout beat the line-150 N2 success and reported a healthy gNB as `fail` —
+   which, with the gate enabled, would have restarted it on every loop.
+3. **N2/E2 liveness no longer comes from the log at all** — see "The gNB logs to
+   a file" below. The gate reads the kernel's SCTP table instead.
+
+`gate:gnb-crash` and `gate:o1-adapter` remain **never auto-remediated**: a
+restart cannot fix a bad argument or a config mismatch, it just flaps.
+
+The gNB gate is also still valuable standalone, as a diagnosis:
 
 ```bash
-./scripts/verify-gnb.sh        # full diagnosis, exit code, no side effects
+./scripts/verify-gnb.sh        # verdict on stdout, detail on stderr, no side effects
 ```
 
-That is exactly how the two real deployment problems were found: a VFIO
-permission failure (`EAL: Cannot open /dev/vfio/171: Permission denied`) and a
-config mismatch (`Maximum PUSCH and SRS concurrency (15) exceeds the number of
-main pool threads (11)`), plus the discovery that the crash-looping container was
-the O1 adapter rather than the gNB.
+### The gNB logs to a file, not to stdout (and the file is huge)
 
-The gates that **are** enabled by default are `verify-core.sh`, `verify-ric.sh`
-and `verify-xapp.sh`, whose signals were verified against the live cluster. To
-turn the gNB steps on for a manual run:
+The OCUDU container config sets:
 
-```bash
-argo -n argo submit --from cronwf/ka6g-reconcile -p gnbGate=true --watch
+```yaml
+log:
+  filename: /var/log/ocudu/gnb.log
+metrics:
+  autostart_stdout_metrics: true
 ```
 
-Then, once a known-good baseline exists: re-derive the `GNB_*` regexes from that
-baseline's logs and flip the default in `workflowtemplate-ops.yaml`.
+so **`kubectl logs` on the gNB returns only the periodic metrics table** — there
+is no N2 or E2 text in it at all. Every check that read the pod's stdout was
+reading the wrong stream and could never pass. The gate reads the file via
+`kubectl exec` instead.
+
+That file reached **~74 GB in about 24 h**, flooded by
+`[OFH] missed incoming User-Plane uplink messages` warnings (one per symbol). It
+cannot be read whole, and a bounded head+tail cannot see its middle — which is
+exactly why N2/E2 *liveness* is taken from the SCTP table rather than from log
+scraping:
+
+```
+`- ESTAB 0 0  10.233.64.125%n2:58513   172.21.6.94:38412     <- N2 to the AMF
+`- ESTAB 0 0  10.233.64.125%eth0:51796 10.233.21.173:36421  <- E2 to e2term
+```
+
+`GNB_N2_PEER_PORT` / `GNB_E2_PEER_PORT` default to those ports and are
+overridable. The log is still used for *corroboration* (the accepted-setup line
+and crash evidence) and is read as a bounded head+tail, cached once per run.
+
+**This log volume is an operational risk, not just an annoyance** — at ~74 GB/day
+it will fill the node's disk. `PRESERVE_OLD_LOGS=false` is already set, so the
+real fix belongs in the OCUDU chart: cap `log.file_max_size`, or suppress the
+OFH warnings. That is a change to `ran-helm-charts/`, not to `ops/`.
 
 ### Other gaps
 
 These are real gaps, all deliberate for an initial version:
 
-1. **The RIC API paths and the gNB log strings are not verified against your
-   images.** `E2MGR_API_PATH`, `SUBMGR_API_PATH` and the `*_REGEX` variables in
-   `lib.sh` are sane defaults, not gospel. The gates fail loudly with
-   `gate:*` plus the raw response when they do not match. Run `verify-all.sh`
-   and `PROBE=1` on a **healthy** testbed first and pin the values that match.
-   This is the first thing to do and the only part that cannot be skipped.
+1. **The RIC API paths and the gNB log strings are verified — on THIS testbed.**
+   `E2MGR_API_PATH`, the `GNB_*_REGEX` patterns and the SCTP peer ports were
+   re-derived from the live cluster on 2026-09-18. They are correct for these
+   images; an image or version change can invalidate them. Re-run
+   `verify-all.sh` (and `PROBE=1 ./scripts/verify-ric.sh`) after any upgrade.
+   `SUBMGR_API_PATH` stays unconfirmed and deliberately unused — the SDL is the
+   authoritative signal, not submgr's REST port.
 2. **RIC Service/deployment names are release-name dependent** (e.g.
    `r3-e2mgr` vs `ricplt-e2mgr`). The scripts discover them by substring
    (`kubectl -n ricplt get svc | grep e2mgr`) and accept `E2MGR_URL` /

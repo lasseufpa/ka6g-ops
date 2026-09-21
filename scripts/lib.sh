@@ -20,13 +20,23 @@ set -uo pipefail
 # ---------------------------------------------------------------------------
 # Targets and namespaces (override from the environment / the Workflow spec)
 # ---------------------------------------------------------------------------
-NS_TP="${NS_TP:-tp-net}"                   # transport network, 5G core, RAN
+# The three testbed layers live in SEPARATE namespaces (changed 2026-09-18):
+#   ran      OCUDU gNB
+#   core     open5gs (AMF, UPF, ...)
+#   tp-net   emulated transport (mininet + ONOS), and its NADs
+# They used to share tp-net, so every call site that assumed NS_TP for the gNB
+# or the core had to be split. A wrong namespace here does not fail loudly: the
+# gate simply reports gate:deps and the remediator is told to leave things
+# alone, so the mistake looks like "the testbed is not deployed".
+NS_RAN="${NS_RAN:-ran}"                    # OCUDU gNB
+NS_CORE="${NS_CORE:-core}"                 # 5G core (open5gs)
+NS_TP="${NS_TP:-tp-net}"                   # emulated transport (mininet + ONOS)
 NS_RICPLT="${NS_RICPLT:-ricplt}"           # near-RT RIC platform
 NS_RICXAPP="${NS_RICXAPP:-ricxapp}"        # RIC xApps
 
-GNB_DEPLOY="${GNB_DEPLOY:-ocudu-gnb}"      # tp-net
-CORE_AMF="${CORE_AMF:-open5gs-amf}"        # tp-net
-CORE_UPF="${CORE_UPF:-open5gs-upf}"        # tp-net
+GNB_DEPLOY="${GNB_DEPLOY:-ocudu-gnb}"      # ran
+CORE_AMF="${CORE_AMF:-open5gs-amf}"        # core
+CORE_UPF="${CORE_UPF:-open5gs-upf}"        # core
 XAPP_NAME="${XAPP_NAME:-hw-python}"        # ricxapp, pods are ricxapp-<name>-*
 XAPP_DEPLOY="${XAPP_DEPLOY:-ricxapp-${XAPP_NAME}}"
 
@@ -50,12 +60,38 @@ SUBMGR_API_PATH="${SUBMGR_API_PATH:-/ric/v1/subscriptions}"
 E2MGR_PORT="${E2MGR_PORT:-3800}"
 SUBMGR_PORT="${SUBMGR_PORT:-8080}"
 
-# gNB log vocabulary. Pattern for OCUDU is taken from
-# ran-helm-charts/ocudu-gnb/README.md ("N2: Connection to AMF ... completed").
-# The E2 pattern is a GUESS and must be confirmed against your image.
-GNB_N2_OK_REGEX="${GNB_N2_OK_REGEX:-N2: Connection to AMF .*(completed|established)}"
-GNB_E2_OK_REGEX="${GNB_E2_OK_REGEX:-(E2|SCTP).*(Setup Response|setup.*accepted|Connection.*established|connected)}"
-GNB_FAIL_REGEX="${GNB_FAIL_REGEX:-(Failed to connect to AMF|timed out|E2.*(rejected|failed)|CU-CP.*crash)}"
+# gNB log vocabulary — RE-DERIVED FROM THE LIVE TESTBED (2026-09-18), not
+# guessed. These are the exact lines observed on a healthy gNB in
+# /var/log/ocudu/gnb.log:
+#   [CU-CP   ] [I] N2: Connection to AMF on 172.21.6.94:38412 was established
+#   [CU-CP   ] [I] Connected to AMF. Supported PLMNs: 00101
+#   [E2-CU-CP] [I] E2 Setup procedure successful.
+#   [E2-CU-CP] [I] E2AP msg, "successfulOutcome.E2setupResponse", transaction id=0
+#
+# The OLD E2 pattern was wrong in the dangerous direction: it matched
+# "E2: Connection to Near-RT-RIC on <ip>:36421 established", which is only
+# SCTP up (the weak claim the README warns about), and did NOT match
+# "E2 Setup procedure successful." (the accepted claim). It would have called
+# E2 healthy on SCTP alone.
+GNB_N2_OK_REGEX="${GNB_N2_OK_REGEX:-N2: Connection to AMF on .* was established|Connected to AMF. Supported PLMNs}"
+GNB_E2_OK_REGEX="${GNB_E2_OK_REGEX:-E2 Setup procedure successful|successfulOutcome.E2setupResponse}"
+# The weak signal, kept separate and for diagnosis only: SCTP association up.
+GNB_E2_SCTP_OK_REGEX="${GNB_E2_SCTP_OK_REGEX:-E2: Connection to Near-RT-RIC on .* established}"
+#
+# Failure patterns, TIGHTENED after reading the live log. The original
+# "timed out" and "E2.*(rejected|failed)" matched lines that are NOT gNB
+# connection faults. Observed on a HEALTHY gNB:
+#   [RRC  ] [W] ue=0 c-rnti=0x4601: "RRC Setup Procedure" timed out after 2000ms
+#   [E2SM-KPM] [E] Failed to pack RIC Indication Message
+# Because the log verdict is "most recent event wins", that UE-level RRC
+# timeout at line 5833 beat the N2/E2 setup successes at lines 150-577 and
+# reported a perfectly healthy gNB as "fail". With the gate enabled that would
+# have restarted the gNB on every loop.
+#
+# A missed real failure degrades to "not detected"; a false failure restarts a
+# healthy gNB. When in doubt, stay narrow.
+GNB_N2_FAIL_REGEX="${GNB_N2_FAIL_REGEX:-Failed to connect to AMF|N2: .*(failed|refused|unreachable)|NGAP.*(failure|refused)}"
+GNB_E2_FAIL_REGEX="${GNB_E2_FAIL_REGEX:-Failed to connect to Near-RT-RIC|E2 Setup (procedure )?failed|RIC Connection Setup Routine.*(failed|unsuccessful)|unsuccessfulOutcome}"
 
 # Startup / configuration failures.
 #
@@ -76,6 +112,32 @@ GNB_RESTART_THRESHOLD="${GNB_RESTART_THRESHOLD:-3}"
 GNB_CONTAINER_NAME="${GNB_CONTAINER_NAME:-ocudu-gnb}"
 O1_CONTAINER_NAME="${O1_CONTAINER_NAME:-ocudu-o1-adapter}"
 
+# ---------------------------------------------------------------------------
+# Where the OCUDU gNB actually writes its log — NOT stdout.
+#
+# The container config sets
+#     log.filename: /var/log/ocudu/gnb.log
+#     metrics.autostart_stdout_metrics: true
+# so `kubectl logs` returns ONLY the periodic metrics table. None of the
+# N2/E2/crash lines are on stdout. The original log-based gates therefore read
+# a log with no N2 or E2 text in it at all and could never pass.
+#
+# The file grows UNBOUNDED here (~74 GB after ~24 h, flooded by
+# "[OFH] missed incoming User-Plane uplink messages" warnings), so it must
+# NEVER be read whole. gnb_log_lines() reads a bounded head (the startup
+# section, where N2/E2 setup happens) plus a bounded tail (recent events).
+# ---------------------------------------------------------------------------
+GNB_LOG_FILE="${GNB_LOG_FILE:-/var/log/ocudu/gnb.log}"
+GNB_LOG_HEAD="${GNB_LOG_HEAD:-8000}"
+GNB_LOG_TAIL="${GNB_LOG_TAIL:-8000}"
+
+# SCTP peer ports, read from the live gNB config (cu_cp.amf.port / e2.port):
+#   172.21.6.94:38412    open5gs-amf (core)
+#   10.233.21.173:36421  service-ricplt-e2term-sctp-alpha (ricplt)
+# N2 is SCTP to the AMF; E2 is SCTP to e2term.
+GNB_N2_PEER_PORT="${GNB_N2_PEER_PORT:-38412}"
+GNB_E2_PEER_PORT="${GNB_E2_PEER_PORT:-36421}"
+
 # xApp log vocabulary — also a guess, confirm it.
 XAPP_SUB_OK_REGEX="${XAPP_SUB_OK_REGEX:-(subscription|Subscribe).*(success|created|accepted|acknowledged)}"
 XAPP_SUB_FAIL_REGEX="${XAPP_SUB_FAIL_REGEX:-(subscription|Subscribe).*(fail|error|reject|timeout)}"
@@ -86,8 +148,17 @@ XAPP_SUB_FAIL_REGEX="${XAPP_SUB_FAIL_REGEX:-(subscription|Subscribe).*(fail|erro
 # These are the authoritative signals: the xApp reads node state from the SDL,
 # so if it is not there the xApp will never subscribe, no matter what e2mgr's
 # REST API says. Redis globs support * ? [..]; braces are literal.
-SDL_NODE_PATTERN="${SDL_NODE_PATTERN:-{e2Manager},RAN:*}"
-SDL_SUBS_PATTERN="${SDL_SUBS_PATTERN:-{submgr_e2SubsDb},*}"
+#
+# NOTE the nested quotes around each default. A literal `}` inside an UNQUOTED
+# ${VAR:-...} default terminates the expansion early:
+#     "${V:-{e2Manager},RAN:*}"   ->   "{e2Manager,RAN:*}"
+# bash stops at the first unquoted `}`, so the value became the glob plus the
+# leftover text, and every re-source appended another ",RAN:*}". This file is
+# deliberately re-sourceable and verify-all.sh sources it once per sub-script,
+# so the gate ended up matching "{e2Manager,RAN:*},RAN:*},RAN:*}" against the
+# SDL, found nothing, and reported a healthy, fully-populated RIC as gate:sdl.
+SDL_NODE_PATTERN="${SDL_NODE_PATTERN:-"{e2Manager},RAN:*"}"
+SDL_SUBS_PATTERN="${SDL_SUBS_PATTERN:-"{submgr_e2SubsDb},*"}"
 
 # ---------------------------------------------------------------------------
 # Verdict tokens
@@ -150,8 +221,37 @@ require_kubectl() {
 # ---------------------------------------------------------------------------
 # Kubernetes helpers
 # ---------------------------------------------------------------------------
+
+# ns_exists <ns> — can this step see that layer's namespace at all?
+#
+# Deliberately NOT `kubectl get namespace <ns>`. That is a CLUSTER-scoped read
+# and this ServiceAccount only ever gets namespaced Roles (see argo/rbac.yaml).
+# Run by hand as a cluster-admin it succeeded; inside a step pod it failed with
+# "forbidden", so ns_exists returned false and EVERY gate answered `unknown`
+# in-cluster while the same gate answered `healthy` from a shell. The workflow
+# then burned its whole retry budget retrying a question it could never answer.
+#
+# A namespaced read answers what the gates actually ask — "is this layer
+# deployed, and can I read it?" — using only verbs the SA already has: pods is
+# granted in every layer namespace, and `kubectl -n N get pods` fails with
+# `namespaces "N" not found` when N is absent.
+#
+# Do NOT "harden" this with --request-timeout. In a step pod there is no
+# kubeconfig, only the mounted SA token, and ANY non-zero --request-timeout
+# makes kubectl lose the API server and fall back to localhost:8080:
+#
+#   couldn't get current server API group list: Get
+#   "http://localhost:8080/api?timeout=10s": dial tcp [::1]:8080: connect: refused
+#
+# Measured in a pod with this image: --request-timeout=0 is fine; 10s, 1m and
+# bare 10 all fail, in any argument position. With a kubeconfig on the host it
+# is harmless, so a gate run by hand cannot catch this — only a pod can.
 ns_exists() {
-    kubectl get namespace "$1" >/dev/null 2>&1
+    local err
+    err=$(kubectl -n "$1" get pods -o name 2>&1 1>/dev/null) && return 0
+    # Report WHY: "not deployed" and "not permitted" need different fixes.
+    log_err "cannot read namespace '$1': ${err%%$'\n'*}"
+    return 1
 }
 
 # deploy_exists <ns> <name>
@@ -358,6 +458,21 @@ sdl_count() {
     printf '%s' "${n:-0}"
 }
 
+# sdl_node_count — E2 nodes the RIC has written to the SDL.
+# This is what the xApp's sdlGetNodeBList() reads.
+sdl_node_count() { sdl_count "$SDL_NODE_PATTERN"; }
+
+# sdl_subs_count — E2 subscriptions recorded by submgr.
+#
+# It proves a subscription happened without depending on submgr's REST port,
+# which could not be confirmed. It lives HERE, not in verify-ric.sh, because
+# verify-xapp.sh needs it too and the workflow runs every gate as its OWN
+# process: verify-xapp.sh sources only lib.sh, so a helper defined in another
+# gate simply does not exist for it. When this lived in verify-ric.sh the call
+# was "command not found", the count came back EMPTY, and verify-xapp.sh
+# reported `gate:xapp-sub` — blaming the xApp for a defect in the gate.
+sdl_subs_count() { sdl_count "$SDL_SUBS_PATTERN"; }
+
 # ---------------------------------------------------------------------------
 # Transport network (Mininet + ONOS)
 #
@@ -389,12 +504,29 @@ ONOS_URL="${ONOS_URL:-http://onos-service.${NS_TP}.svc.cluster.local:8181}"
 ONOS_USER="${ONOS_USER:-onos}"
 ONOS_PASSWORD="${ONOS_PASSWORD:-rocks}"
 
-# nad_config <name> — raw CNI config of a NetworkAttachmentDefinition.
+# nad_config <namespace> <name> — raw CNI config of a NetworkAttachmentDefinition.
+#
+# The namespace is a parameter because NADs are namespace-scoped and follow
+# their pods: the gNB's are in `ran`, the core's in `core`, the emulated
+# transport's in `tp-net`.
 nad_config() {
-    kubectl -n "$NS_TP" get net-attach-def "$1" -o jsonpath='{.spec.config}' 2>/dev/null
+    local out rc
+    out=$(kubectl -n "$1" get net-attach-def "$2" -o jsonpath='{.spec.config}' 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # NOT `2>/dev/null`. Swallowing this error turned "forbidden" into an
+        # empty config, and an empty config made the transport gate report
+        # `skipped` — a verdict assert-healthy tolerates. A missing RBAC rule
+        # therefore read as "this check does not apply" and the emulated fabric
+        # went unverified while the reconcile loop stayed green.
+        log_err "cannot read net-attach-def $1/$2: ${out%%$'\n'*}"
+        return 1
+    fi
+    printf '%s' "$out"
 }
 
-# first_addr_from_nad <name> — the first address in the NAD's ipam.addresses.
+# first_addr_from_nad <namespace> <name> — the first address in the NAD's
+# ipam.addresses.
 #
 # The stored spec.config keeps the original formatting, i.e. pretty-printed
 # across several lines with a space after the colon, so it is minified FIRST.
@@ -404,20 +536,26 @@ nad_config() {
 # Parsed from the addresses array specifically, because the same blob also
 # contains route destinations and gateways that would otherwise match first.
 first_addr_from_nad() {
-    nad_config "$1" \
+    nad_config "$1" "$2" \
         | tr -d ' \t\n' \
         | grep -oE '"addresses":\[[^]]*\]' \
         | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
         | head -n1
 }
 
-# mininet_mode <nad-name> — prints "mininet", "direct" or "" (unknown).
-# Decided from the NAD, which is declarative and does not depend on any pod
-# being executable: only the mininet address plan uses 10.0.2.x / 10.0.3.x.
+# mininet_mode <namespace> <nad-name> — prints "mininet", "direct" or ""
+# (unknown). Decided from the NAD, which is declarative and does not depend on
+# any pod being executable: only the mininet address plan uses 10.0.2.x /
+# 10.0.3.x.
+# mininet_mode <ns> <nad> — 'mininet' | 'direct'.
+#
+# Prints nothing and returns 0 when the NAD is readable but its mode is not one
+# we recognise. Returns non-zero when the NAD could not be read at all, which
+# the caller must not confuse with "there is no transport here".
 mininet_mode() {
     local cfg
-    cfg=$(nad_config "$1")
-    [ -n "$cfg" ] || return 0
+    cfg=$(nad_config "$1" "$2") || return 1
+    [ -n "$cfg" ] || return 1
     case "$cfg" in
         *10.0.2.*|*10.0.3.*) printf 'mininet' ;;
         *172.21.*)           printf 'direct'  ;;
@@ -490,7 +628,7 @@ pod_ping() {
 # and the core pods are the stable, curl-equipped vantage point in tp-net.
 onos_get() {
     local path="$1" out
-    out=$(kubectl -n "$NS_TP" exec "deploy/$CORE_AMF" -- \
+    out=$(kubectl -n "$NS_CORE" exec "deploy/$CORE_AMF" -- \
         curl -s -u "${ONOS_USER}:${ONOS_PASSWORD}" --max-time 8 "${ONOS_URL}${path}" 2>/dev/null)
     [ -n "$out" ] || return 1
     printf '%s' "$out"
@@ -580,6 +718,133 @@ log_grep() {
 # health (to avoid blaming the gNB when the RIC is the broken party). Putting
 # this in lib.sh breaks what would otherwise be a cycle.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# gNB log access — reads the FILE inside the container, not stdout.
+#
+# See the GNB_LOG_FILE note above: `kubectl logs` on this pod returns only the
+# metrics table. Bounded head + tail, in that order, so that a line-number
+# comparison still means "earlier line = earlier event".
+# ---------------------------------------------------------------------------
+gnb_log_lines() {
+    local pod
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 0
+    # The head+tail windows must NOT overlap. If they do, every early line is
+    # emitted twice and the duplicate lands at a HIGHER line number than the
+    # original — so a failure that happened BEFORE a success is scored as
+    # happening after it, and gnb_log_verdict() reports "fail" on a healthy gNB.
+    # That is reachable in practice: right after a restart the log is shorter
+    # than head+tail, which is exactly when the gate is most likely to run.
+    # So read the whole file when it fits, and only split when it does not
+    # (total > head + tail guarantees the two windows are disjoint). "When it
+    # fits" is decided by a BOUNDED read — see the note in the script below;
+    # answering it with `wc -l` cost a full scan of a 22.7 GB file per run.
+    #
+    # SC2016 is expected and intended: the script below is single-quoted so that
+    # it is evaluated by the shell INSIDE the container, not by this one.
+    # shellcheck disable=SC2016
+    kubectl -n "$NS_RAN" exec "$pod" -- sh -c '
+        f="$1"; h="$2"; t="$3"
+        # Read at most h+t lines — never the whole file.
+        #
+        # This used to be `total=$(wc -l < "$f")`, which is O(file). The file
+        # is tens of GB (22.7 GB measured on 2026-09-21, and growing), so every
+        # gate run read all of it and took minutes instead of seconds, while
+        # the cron loop re-ran it on every pass. The bounded head
+        # below answers the same question: if it yields FEWER than h+t lines
+        # the whole file fits in the window (so `cat` it, and that cat is
+        # bounded too); if it yields h+t, the file is at least that long, which
+        # is exactly the condition that makes the two windows disjoint.
+        seen=$(head -n $((h + t)) "$f" 2>/dev/null | wc -l)
+        if [ "${seen:-0}" -lt $((h + t)) ]; then
+            cat "$f" 2>/dev/null
+        else
+            head -n "$h" "$f" 2>/dev/null
+            tail -n "$t" "$f" 2>/dev/null
+        fi
+    ' sh "$GNB_LOG_FILE" "$GNB_LOG_HEAD" "$GNB_LOG_TAIL" 2>/dev/null
+}
+
+# gnb_log_verdict <ok-regex> <fail-regex> — ok | fail | absent
+# Same "most recent event wins" rule as log_verdict(), over the bounded view.
+gnb_log_verdict() {
+    local lines last_ok last_fail
+    lines=$(gnb_log_lines)
+    if [ -z "$lines" ]; then
+        echo "absent"
+        return
+    fi
+    last_ok=$(printf '%s\n' "$lines" | grep -nEi -- "$1" | tail -n1 | cut -d: -f1)
+    last_fail=$(printf '%s\n' "$lines" | grep -nEi -- "$2" | tail -n1 | cut -d: -f1)
+    probe "gnb log last_ok_line=${last_ok:-none} last_fail_line=${last_fail:-none}"
+    if [ -z "$last_ok" ]; then
+        echo "fail"
+    elif [ -n "$last_fail" ] && [ "$last_fail" -gt "$last_ok" ]; then
+        echo "fail"
+    else
+        echo "ok"
+    fi
+}
+
+# gnb_sctp_peers — the ESTAB SCTP association lines in the gNB's network
+# namespace, or empty if unreadable.
+#
+# This is the cheap CURRENT-STATE signal, and it is preferred over the log for
+# liveness on this testbed: the log is ~74 GB and its middle cannot be read in
+# bounded time, so a disconnect ten minutes ago would be invisible to
+# head+tail. The kernel's socket table has no such blind spot.
+gnb_log_grep() {
+    gnb_log_lines | grep -nEi -- "$1" | tail -n20 >&2
+}
+
+# gnb_sctp_peers — the raw `ss` SCTP output for the gNB, or non-zero if the
+# measurement could not be taken at all.
+gnb_sctp_peers() {
+    local pod
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 1
+    kubectl -n "$NS_RAN" exec "$pod" -- ss -H -an -A sctp 2>/dev/null
+}
+
+# gnb_sctp_peer_state <peer-port> — prints "up", "down" or "unknown".
+#
+# "unknown" means no measurement was taken (exec failed, `ss` missing, RBAC
+# denied). It is kept distinct from "down" on purpose: scoring a broken
+# measurement as a failure would restart a healthy gNB — the same class of bug
+# the README records for pod_ping ("a broken measurement must never be reported
+# as packet loss").
+gnb_sctp_peer_state() {
+    local port="$1" out
+    if ! out=$(gnb_sctp_peers); then
+        printf 'unknown'
+        return 0
+    fi
+    if printf '%s\n' "$out" | grep -E 'ESTAB' | grep -qE "[:.]${port}[[:space:]]*$"; then
+        printf 'up'
+    else
+        printf 'down'
+    fi
+}
+
+# gnb_sctp_peer_up <peer-port> — boolean convenience wrapper.
+gnb_sctp_peer_up() { [ "$(gnb_sctp_peer_state "$1")" = "up" ]; }
+
+gnb_n2_log_ok() { [ "$(gnb_log_verdict "$GNB_N2_OK_REGEX" "$GNB_N2_FAIL_REGEX")" = "ok" ]; }
+gnb_e2_log_ok() { [ "$(gnb_log_verdict "$GNB_E2_OK_REGEX" "$GNB_E2_FAIL_REGEX")" = "ok" ]; }
+
+# gnb_claims_e2 — is the gNB CLAIMING E2 connectivity?
+#
+# Deliberately the SCTP association, not the accepted-setup log line: "E2
+# connected" in the gNB log means SCTP up + E2 Setup Request sent, and that is
+# precisely the "claim" verify-ric.sh corroborates from the RIC side. Using the
+# socket table makes the predicate current-state instead of depending on a line
+# that scrolled away in a multi-gigabyte file.
 gnb_claims_e2() {
-    [ "$(log_verdict "$NS_TP" "$GNB_DEPLOY" "$GNB_E2_OK_REGEX" "$GNB_FAIL_REGEX")" = "ok" ]
+    local st
+    st=$(gnb_sctp_peer_state "$GNB_E2_PEER_PORT")
+    case "$st" in
+        up)   return 0 ;;
+        down) return 1 ;;
+        *)    [ "$(gnb_log_verdict "$GNB_E2_SCTP_OK_REGEX" "$GNB_E2_FAIL_REGEX")" = "ok" ] ;;
+    esac
 }

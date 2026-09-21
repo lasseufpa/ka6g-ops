@@ -95,14 +95,15 @@ sdl_ok() {
 
 # --- authoritative RIC-side signals (both verified on the live testbed) ----
 
-# sdl_node_count — E2 nodes the RIC has written to the SDL.
-# This is what the xApp's sdlGetNodeBList() reads.
-sdl_node_count() { sdl_count "$SDL_NODE_PATTERN"; }
-
-# sdl_subs_count — E2 subscriptions recorded by submgr.
-# Used by verify-xapp.sh: it proves a subscription happened without depending
-# on submgr's REST port, which could not be confirmed.
-sdl_subs_count() { sdl_count "$SDL_SUBS_PATTERN"; }
+# sdl_node_count() and sdl_subs_count() live in lib.sh, NOT here.
+#
+# verify-xapp.sh needs sdl_subs_count as well, and the workflow runs every gate
+# as its OWN process. The file-level sourcing below only helps verify-gnb.sh and
+# remediate.sh (which source this file); verify-xapp.sh sources lib.sh alone and
+# therefore saw "command not found", got an empty count, and reported
+# `gate:xapp-sub` — blaming the xApp for a defect in the gate. The bug stayed
+# hidden while the xApp was absent, because the pod check returns `gate:deps`
+# before the count is ever read.
 
 # e2mgr_reports_connected — the REST API lists at least one CONNECTED node.
 # Diagnostic only: an unreachable API is ambiguous and must not gate.

@@ -18,7 +18,21 @@ metadata:
   labels:
     app.kubernetes.io/part-of: ka6g-testbed
 spec:
-  schedule: "*/2 * * * *"
+  # Argo Workflows v4 renamed `schedule` (a string) to `schedules` (an array) —
+  # a breaking change from v3, where this read `schedule: "*/10 * * * *"`.
+  # Verified against the installed CRD schema, which lists: schedules,
+  # concurrencyPolicy, startingDeadlineSeconds, successfulJobsHistoryLimit,
+  # failedJobsHistoryLimit, timezone, suspend, stopStrategy, when,
+  # workflowMetadata, workflowSpec.
+  #
+  # 10 minutes, not 2. The loop is the detector, not the brake: `cooldown` (300 s)
+  # and the attempt budget (3 restarts/hour/target) are what limit action, so a
+  # faster loop buys detection latency the brakes then throw away, at ~5x the pod
+  # churn (each pass is 4-5 step pods) and ~5x less history for the same
+  # retention. On a cluster whose CNI already stalls pod sandboxes, that is not
+  # free. Tighten it if you later need faster detection than 10 minutes.
+  schedules:
+    - "*/10 * * * *"
   timezone: "Etc/UTC"
 
   # Essential: without this, a slow loop can overlap the next one and two
@@ -28,12 +42,34 @@ spec:
   # If the controller was down, do not try to catch up on missed runs.
   startingDeadlineSeconds: 30
 
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
+  # Retention for the report-only observation period.
+  #
+  # At the shipped limits (3/3) this loop kept about SIX MINUTES of history, and
+  # the WorkflowTemplate's ttlStrategy deleted even that after an hour — so
+  # "run it in report-only mode for a few days" could not actually be done. The
+  # verdicts and their detail live in each Workflow object (node output
+  # parameters), so keeping the objects IS keeping the evidence.
+  #
+  # At 10 minutes a run that is 144 runs a day, so 500 successes covers about
+  # 3.5 days; each Workflow is tens of KB, i.e. some tens of MB of etcd in total.
+  successfulJobsHistoryLimit: 500
+  failedJobsHistoryLimit: 100
 
   workflowSpec:
     workflowTemplateRef:
       name: ka6g-ops
+
+    # Duplicated from workflowtemplate-ops.yaml ON PURPOSE.
+    #
+    # Whether a nodeSelector declared in a referenced WorkflowTemplate is
+    # merged into the Workflow the cron actually creates is not something to
+    # bet on, and the failure is silent: the pods simply land anywhere, and the
+    # first one on a cold node spends minutes pulling argoexec. Setting it in
+    # both places makes the outcome independent of that merge behaviour.
+    # Keep the two values identical.
+    nodeSelector:
+      kubernetes.io/hostname: ka6g-dev-wk01
+
     arguments:
       parameters:
         - name: dryRun

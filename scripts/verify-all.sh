@@ -38,7 +38,7 @@ record() {
 }
 
 echo "=== ka6g-testbed gate summary ===" >&2
-echo "namespaces: tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP" >&2
+echo "namespaces: ran=$NS_RAN core=$NS_CORE tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP" >&2
 echo >&2
 
 record "core"        "$(core_gate)"
