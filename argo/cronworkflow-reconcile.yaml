@@ -76,6 +76,6 @@ spec:
           # === THE SWITCH ===
           # "true"  = report only. Remediation is logged, nothing is restarted.
           # "false" = restarts are performed (still rate-limited by `cooldown`).
-          value: "true"
+          value: "false"
         - name: cooldown
           value: "300"
