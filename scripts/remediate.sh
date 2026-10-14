@@ -323,7 +323,7 @@ remediate() {
             run "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
-        gate:xapp|gate:xapp-sub)
+        gate:xapp|gate:xapp-sub|gate:xapp-health)
             log "gate '$1': xApp is a leaf -> restart the xApp only"
             run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"
             ;;

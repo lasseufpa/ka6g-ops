@@ -5,14 +5,14 @@
 #   gate            one check. NEVER fails the workflow — it reports a verdict
 #                   as an output parameter. This is what branching reads.
 #   wait            the same check under retryStrategy. This is the "sometimes I
-#                   have to wait for it to work" mechanism: no sleep loops in
-#                   bash. Marks the step failed on exhaustion; every step that
-#                   uses it sets `continueOn: failed` so the flow still reaches
-#                   assert-healthy.
+#                   have to wait for it to work" mechanism. Marks the step
+#                   failed on exhaustion; every step that uses it sets
+#                   `continueOn: failed` so the flow still reaches assert-healthy.
 #   remediate       runs remediate.sh --auto, which re-derives the verdict from
 #                   live state and acts (owner first, then cachers). NEVER fails
 #                   the workflow.
-#   assert-healthy  the ONLY step allowed to fail the workflow.
+#   assert-healthy  final recheck; if state drifted since the gates, run one
+#                   ordered remediation and retry before failing the workflow.
 #
 # Consequence: a red workflow means "still unhealthy after remediation — needs a
 # human". Ignore the intermediate step colours; only assert-healthy decides.
@@ -38,8 +38,8 @@ spec:
 
   # A stuck loop is worse than no loop. 30 min is generous for 4 gates + waits.
   activeDeadlineSeconds: 1800
-  # Keep the Workflow OBJECT for days, so the report-only observation period can
-  # actually be reviewed. The per-gate verdicts and their detail survive here as
+  # Keep the Workflow OBJECT for days so per-gate verdicts and remediation
+  # details remain available for review. They survive here as
   # node output parameters — the POD logs do not, because podGC below deletes the
   # pods on completion. At the default 3600 the evidence was gone within the
   # hour, which made "watch it for a few days" impossible to carry out.
@@ -55,8 +55,8 @@ spec:
       # Must match the tag pushed by image/build.sh.
       - name: image
         value: 10.10.61.41:32000/ka6g-ops:0.1.0
-      # Report-only until the gates have been validated on a healthy testbed.
-      # This is the safety catch: remediate.sh writes nothing while it is true.
+      # Safe default for manually submitted workflows. The CronWorkflow
+      # explicitly overrides this to false to enable supported remediations.
       - name: dryRun
         value: "true"
       # Circuit breaker: refuse to restart a target restarted less than this
@@ -334,48 +334,90 @@ spec:
             defaultMode: 0755
 
     # -----------------------------------------------------------------------
-    # assert-healthy — the only step that can fail the workflow.
+    # assert-healthy — final recheck and last-mile recovery.
     #
     # Checks the verifiable gates only. verify-gnb.sh is included when gnbGate
-    # is enabled, so a disabled gNB gate cannot turn the workflow red.
+    # is enabled, so a disabled gNB gate cannot turn the workflow red. State
+    # can change between the earlier gate/remediation steps and this recheck;
+    # when it does, remediate once from fresh state and retry the full set.
     # -----------------------------------------------------------------------
     - name: assert-healthy
+      outputs:
+        parameters:
+          - name: summary
+            valueFrom:
+              path: /out/summary
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]
         args:
           - |
-            rc=0
+            mkdir -p /out
+            attempt=0
+            delay=30
+            remediated=0
+            : >/tmp/remediation-detail
             if [ "{{workflow.parameters.gnbGate}}" = "true" ]; then
               scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-xapp.sh"
             else
               scripts="verify-core.sh verify-ric.sh verify-xapp.sh"
-              echo "note: gNB gate is disabled (gnbGate=false) — the gNB is not"
-              echo "      being asserted while the O1 adaptation is in progress"
             fi
             scripts="$scripts verify-mininet.sh"
-            for s in $scripts; do
-              v=$(bash "/scripts/$s") || true
-              [ -n "$v" ] || v=unknown
-              printf '%-20s %s\n' "$s" "$v"
-              # skipped means the check did not apply. Not a failure, but always
-              # printed so it cannot be mistaken for a pass.
-              case "$v" in
-                healthy|skipped) ;;
-                *) rc=1 ;;
-              esac
+            while true; do
+              attempt=$((attempt + 1))
+              rc=0
+              : >/out/summary
+              echo "final verification attempt ${attempt}/12" | tee -a /out/summary
+              if [ -s /tmp/remediation-detail ]; then
+                echo "ordered remediation from the first failed final check:" | tee -a /out/summary
+                cat /tmp/remediation-detail | tee -a /out/summary
+              fi
+              if [ "{{workflow.parameters.gnbGate}}" != "true" ]; then
+                printf '%s\n' "note: gNB gate is disabled (gnbGate=false) — the gNB is not" \
+                  "      being asserted while the O1 adaptation is in progress" | tee -a /out/summary
+              fi
+              for s in $scripts; do
+                bash "/scripts/$s" >/tmp/verdict 2>/tmp/detail || true
+                v=$(cat /tmp/verdict)
+                [ -n "$v" ] || v=unknown
+                printf '%-20s %s\n' "$s" "$v" | tee -a /out/summary
+                if [ -s /tmp/detail ]; then
+                  tail -n 40 /tmp/detail | tee -a /out/summary
+                fi
+                case "$v" in
+                  healthy|skipped) ;;
+                  *) rc=1 ;;
+                esac
+              done
+              if [ "$rc" -eq 0 ]; then
+                exit 0
+              fi
+              if [ "$remediated" -eq 0 ]; then
+                echo "final verification found unhealthy state; deriving and applying one ordered remediation" | tee -a /out/summary
+                DRY_RUN="{{workflow.parameters.dryRun}}" \
+                MIN_RESTART_INTERVAL="{{workflow.parameters.cooldown}}" \
+                  bash /scripts/remediate.sh --auto >/tmp/remediation-detail 2>&1 || true
+                remediated=1
+              fi
+              if [ "$attempt" -ge 12 ]; then
+                echo "STILL UNHEALTHY after remediation — this needs a human." | tee -a /out/summary
+                echo "The first non-healthy gate above names the layer; see state-ownership.md for the restart rule." | tee -a /out/summary
+                exit 1
+              fi
+              echo "retrying final verification in ${delay}s" | tee -a /out/summary
+              sleep "$delay"
+              if [ "$delay" -lt 120 ]; then
+                delay=$((delay * 2))
+                [ "$delay" -le 120 ] || delay=120
+              fi
             done
-            if [ "$rc" -ne 0 ]; then
-              echo
-              echo "STILL UNHEALTHY after remediation — this needs a human."
-              echo "The first non-healthy gate above names the layer;"
-              echo "see state-ownership.md for the restart rule."
-            fi
-            exit "$rc"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
+          - {name: out, mountPath: /out}
       volumes:
         - name: scripts
           configMap:
             name: ka6g-ops-scripts
             defaultMode: 0755
+        - name: out
+          emptyDir: {}

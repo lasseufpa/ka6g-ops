@@ -150,7 +150,7 @@ ric_internal_gate() {
 # --- B. full gate: internal health, plus corroboration of the gNB's claim ---
 
 ric_gate() {
-    local internal
+    local internal states prefix count missing=()
     internal=$(ric_internal_gate)
     if [ "$internal" != "$V_HEALTHY" ]; then
         echo "$internal"
@@ -165,6 +165,35 @@ ric_gate() {
         return
     fi
     log "gNB claims E2 is up — corroborating from the RIC side..."
+
+    # e2mgr reports each CU-CP, CU-UP, and DU E2 identity separately. A single
+    # registered node is not enough for the split OCUDU deployment.
+    if ! states=$(e2mgr_node_states); then
+        log_err "cannot read e2mgr node states; cannot verify all OCUDU E2 nodes"
+        echo "$V_UNKNOWN"
+        return
+    fi
+    if ! printf '%s' "$states" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        log_err "e2mgr returned an invalid node-state payload"
+        echo "$V_UNKNOWN"
+        return
+    fi
+    for prefix in $GNB_E2_EXPECTED_NODE_PREFIXES; do
+        count=$(printf '%s' "$states" | jq -r --arg prefix "$prefix" \
+            '[.[] | select(.connectionStatus == "CONNECTED" and ((.inventoryName // "") | startswith($prefix)))] | length')
+        if [ "$count" -lt 1 ]; then
+            missing+=("$prefix (connected matches: $count)")
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_err "expected a CONNECTED RIC node for each OCUDU function; incomplete: ${missing[*]}"
+        if [ "$PROBE" = "1" ]; then
+            printf '%s' "$states" | jq -r '.[] | [.inventoryName, .connectionStatus] | @tsv' >&2
+        fi
+        echo "gate:e2mgr"
+        return
+    fi
+    log "e2mgr: all three OCUDU E2 nodes are CONNECTED"
 
     local nodes
     nodes=$(sdl_node_count)

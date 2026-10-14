@@ -176,7 +176,8 @@ rules:
   - apiGroups: [""]
     resources: [pods, pods/log]
     verbs: [get, list, watch]
-  # verify-gnb.sh execs into the gNB pod for two read-only reads:
+  # verify-gnb.sh execs into the `ocudu-gnb` container (not either O1 sidecar)
+  # for two read-only reads:
   #   ss -H -an -A sctp            -> N2/E2 association state
   #   head/tail /var/log/ocudu/gnb.log -> the real log (stdout has no N2/E2)
   # Both are reads, but pods/exec is a `create` verb in RBAC terms.

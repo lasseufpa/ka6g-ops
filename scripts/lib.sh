@@ -138,9 +138,14 @@ GNB_LOG_TAIL="${GNB_LOG_TAIL:-8000}"
 GNB_N2_PEER_PORT="${GNB_N2_PEER_PORT:-38412}"
 GNB_E2_PEER_PORT="${GNB_E2_PEER_PORT:-36421}"
 
-# xApp log vocabulary — also a guess, confirm it.
-XAPP_SUB_OK_REGEX="${XAPP_SUB_OK_REGEX:-(subscription|Subscribe).*(success|created|accepted|acknowledged)}"
-XAPP_SUB_FAIL_REGEX="${XAPP_SUB_FAIL_REGEX:-(subscription|Subscribe).*(fail|error|reject|timeout)}"
+# e2mgr inventory-name prefixes for the split OCUDU gNB E2 functions.
+GNB_E2_EXPECTED_NODE_PREFIXES="${GNB_E2_EXPECTED_NODE_PREFIXES:-gnb_ gnbc_ gnbd_}"
+
+# Repeated failures for one xApp subscription target are actionable. A single
+# failed attempt is tolerated while the xApp's retry/reconciliation runs.
+XAPP_SUB_FAILURE_WINDOW="${XAPP_SUB_FAILURE_WINDOW:-5m}"
+XAPP_SUB_FAILURE_THRESHOLD="${XAPP_SUB_FAILURE_THRESHOLD:-3}"
+XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-5m}"
 
 # SDL key namespaces — VERIFIED on the live testbed (see README):
 #   {e2Manager},RAN:<inventoryName>   one key per E2 node the RIC has registered
@@ -743,7 +748,7 @@ gnb_log_lines() {
     # SC2016 is expected and intended: the script below is single-quoted so that
     # it is evaluated by the shell INSIDE the container, not by this one.
     # shellcheck disable=SC2016
-    kubectl -n "$NS_RAN" exec "$pod" -- sh -c '
+    kubectl -n "$NS_RAN" exec "$pod" -c "$GNB_CONTAINER_NAME" -- sh -c '
         f="$1"; h="$2"; t="$3"
         # Read at most h+t lines — never the whole file.
         #
@@ -803,7 +808,7 @@ gnb_sctp_peers() {
     local pod
     pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
     [ -n "$pod" ] || return 1
-    kubectl -n "$NS_RAN" exec "$pod" -- ss -H -an -A sctp 2>/dev/null
+    kubectl -n "$NS_RAN" exec "$pod" -c "$GNB_CONTAINER_NAME" -- ss -H -an -A sctp 2>/dev/null
 }
 
 # gnb_sctp_peer_state <peer-port> — prints "up", "down" or "unknown".

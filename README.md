@@ -39,6 +39,24 @@ only covers its own hop.
 The gates below check that chain from the **authoritative side** at each step,
 and the first failing gate names the remediation.
 
+For the split OCUDU deployment, `verify-ric.sh` requires the CU-CP, CU-UP, and
+DU inventory prefixes (`gnb_*`, `gnbc_*`, and `gnbd_*`) each to have a
+`CONNECTED` match in e2mgr; inventory IDs may change without changing the
+function check. `verify-xapp.sh` does not enforce a fixed subscription count:
+it gates repeated failures for the same configured subscription target and also
+requires at least one successful `XAPP_HEALTH` report within the health window
+for each function prefix, showing KPM indications, decoded metric records, and
+InfluxDB writes. Idle summary intervals are tolerated when a successful report
+also exists in the window. Thus a
+running xApp with accepted subscriptions but no indication traffic or metric
+writes is not reported healthy. A small number of subscription failures is
+tolerated while retry/reconciliation runs. The default threshold is three
+distinct failed attempts within five minutes; `XAPP_SUB_FAILURE_THRESHOLD` and
+`XAPP_SUB_FAILURE_WINDOW` can override it. Health summaries are checked over
+the most recent five minutes by default; `XAPP_HEALTH_WINDOW` can override it.
+The final Argo assertion stores its per-gate verdicts and diagnostic details in
+the Workflow node output, so failures remain inspectable after step-pod cleanup.
+
 ## The restart rule
 
 > **The restart order is the inverse of the state-ownership order.**
@@ -100,9 +118,10 @@ gate:o1-adapter  # a sidecar in the OCUDU pod fails to start — never auto-reme
 gate:gnb-n2      # no satisfactory N2 attach to the AMF
 gate:gnb-e2      # the gNB does not report an accepted E2 setup
 gate:core-n2     # the 5G core cannot serve the RAN
-gate:e2mgr       # the gNB claims E2 ok but the RIC has no node registered
+gate:e2mgr       # the gNB claims E2 ok but one or more expected RIC nodes are not connected
 gate:sdl         # the SDL is unreachable, or e2mgr has the node but never wrote it
-gate:xapp-sub    # a Running xApp has no E2 subscription recorded
+gate:xapp-sub    # an xApp subscription target repeatedly fails
+gate:xapp-health # an E2 function has no recent successful indication/metric writes
 gate:deps        # a required pod is not running at all — never auto-remediated
 
 gate:mininet-mode     # gNB and core NADs disagree about the topology
@@ -353,36 +372,53 @@ so two loops can never fight):
 check RIC ──broken──> remediate (owner first, then cachers) ──> wait for RIC green
    │
  healthy
-   └──> wait for gNB (N2 + E2) ──> wait for xApp ──> assert-healthy
+   └──> wait for gNB (N2 + E2) ──> wait for xApp ──> final recheck
+                                                    └─drift──> remediate once, retry
 ```
 
 * **`gate`** runs a verify script once. `continueOn: failed: true` so the flow
   branches instead of aborting.
 * **`wait`** is the "sometimes I have to wait for it to work" mechanism: the same
-  script under `retryStrategy` (12 × ~30 s). No `sleep` loops in bash.
+  script under `retryStrategy` (12 × ~30 s).
 * **`remediate`** runs `remediate.sh <gate>` — the disagreement matrix.
-* **`assert-healthy`** is the only step allowed to fail the workflow. A red
-  workflow therefore means **"still broken after remediation, needs a human"** —
-  ignore the intermediate step colours.
+* **`assert-healthy`** repeats all enabled gates after the earlier checks. If
+  state became unhealthy in the meantime, it re-derives the current fault with
+  `remediate.sh --auto`, applies the same ordered restart cascade once, and
+  retries verification with capped backoff. A red workflow therefore means
+  **"still broken after the final recovery attempt, needs a human"** — ignore
+  the intermediate step colours.
 
-### Dry-run first
+### Automatic remediation mode
 
-`remediate.sh` **defaults to report-only**. It prints what it would restart and
-touches nothing. `cronworkflow-reconcile.yaml` ships with `dryRun: "true"`.
+The `remediate.sh` command itself and the reusable `ka6g-ops` WorkflowTemplate
+default to report-only (`dryRun: "true"`). The installed
+`ka6g-reconcile` CronWorkflow overrides that default with `dryRun: "false"` and
+runs every 10 minutes, so its workflows can restart supported targets when a
+gate identifies a recoverable fault. The CronWorkflow remains opt-in at
+installation time (`INSTALL_CRON=true`).
 
-After a few days of report-only output matching what you would have done by
-hand, flip the switch **in the file** and re-apply:
+Automatic remediation is deliberately limited to the gates in "Which gates may
+act, and which will not" below. Startup/configuration failures, missing
+dependencies, unknown results and Mininet faults are reported but not fixed
+automatically. In particular, `gate:gnb-crash` and `gate:o1-adapter` do not
+trigger a restart.
+
+To pause writes and return the CronWorkflow to report-only operation, change
+`dryRun` to `"true"` in the manifest and re-apply it:
 
 ```bash
-# edit ops/argo/cronworkflow-reconcile.yaml -> dryRun: "false"
+# edit ops/argo/cronworkflow-reconcile.yaml -> dryRun: "true"
 kubectl -n argo apply -f ops/argo/cronworkflow-reconcile.yaml
 ```
 
-That is deliberately a file edit rather than a `kubectl patch`, so the change is
-reviewable in Git and cannot be silently reverted by the next `install.sh`.
+To enable writes again, set it back to `"false"` and re-apply. Editing the
+manifest rather than using `kubectl patch` keeps the mode reviewable in Git and
+prevents the next `install.sh` from silently reverting the live setting.
 
-A middle step worth taking: enable one gate at a time. `cooldown` (default
-300 s) is the rate limiter; raise it while you build confidence.
+The template's `"true"` default is retained as a safety net for manually
+submitted workflows that do not pass an explicit `dryRun` argument. The
+CronWorkflow's `"false"` override is the deliberate switch for its unattended
+loop.
 
 ### The write path, and its interlock
 
@@ -558,8 +594,9 @@ INSTALL_CRON=true ./argo/install.sh
 # 3. confirm, now that everything exists
 ./scripts/preflight.sh
 
-# 4. until this changes, nothing is written
-#    argo/cronworkflow-reconcile.yaml -> dryRun: "true"
+# 4. verify mode before enabling the unattended loop
+#    current CronWorkflow setting: dryRun: "false" (supported fixes enabled)
+#    set it to "true" in argo/cronworkflow-reconcile.yaml to pause writes
 ```
 
 The RBAC check is not decorative. This testbed has already produced the failure
@@ -705,9 +742,9 @@ dependency for good, at the cost of one more slow download.
 
 ### The four rails
 
-| Rail | Default | What it prevents |
+| Rail | Current setting | What it prevents |
 | --- | --- | --- |
-| `DRY_RUN=true` | on | Everything. Nothing is written until you change it. |
+| `dryRun` | `"false"` for the CronWorkflow; `"true"` for the template/script defaults | Enables fixes only for explicitly supported gates. |
 | in-cluster/`ALLOW_LOCAL_APPLY` interlock | on | A `DRY_RUN=false` from a workstation with the wrong kubeconfig context. |
 | `MIN_RESTART_INTERVAL` (300 s) | on | Simultaneous flapping of one target. |
 | `MAX_ATTEMPTS`/`ATTEMPT_WINDOW` (3 per hour) | on | The **slow** loop: a fault no restart can fix would otherwise be restarted every cooldown, forever. |
@@ -751,7 +788,7 @@ human (no automated action for that gate, or the budget is spent).
 | `gate:gnb-n2`, `gate:gnb-e2` | restart the gNB | Leaf: nobody caches its state. |
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
 | `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
-| `gate:xapp-sub` | restart the xApp | Leaf. |
+| `gate:xapp-sub`, `gate:xapp-health` | restart the xApp | Leaf. |
 | `gate:gnb-crash`, `gate:o1-adapter` | **never** | A restart cannot fix a bad argument or a config mismatch; it would flap. |
 | `gate:deps` | **never** | Nothing is running — a deployment problem, not a hang. |
 | `gate:mininet-*` | **never (yet)** | The topology is rebuilt from a `hostPath` tree at pod start; a blind restart may hurt. Promote `gate:mininet-path` first, after watching it fix things more than once. |
@@ -760,40 +797,32 @@ human (no automated action for that gate, or the budget is spent).
 ### Going live, in order
 
 1. `./scripts/preflight.sh --smoke` — must exit 0. Plain `preflight.sh` cannot see a gate that answers differently inside a step pod.
-2. `./scripts/remediate.sh --auto` — dry-run. Every line should be `[DRY-RUN] would restart …`. If any action surprises you, fix the matrix, not the observation.
-3. `./scripts/remediate.sh --auto` every 10 min for a few days (cron, or the CronWorkflow left on `dryRun=true`). Compare its reports with what you actually did.
-4. Flip `dryRun` to `"false"` **in the file** and re-apply. Start with one gate if you prefer: leaving the others as `needs a human` is a valid steady state.
+2. Confirm the intended mode with `./scripts/preflight.sh`; it reports whether the installed CronWorkflow is in report-only or acting mode.
+3. In acting mode, `ka6g-reconcile` checks every 10 minutes and performs the ordered restart actions for supported gates. Review each Workflow's gate verdicts and remediation logs; `assert-healthy` fails the Workflow if recovery did not succeed.
+4. If the loop should only report, set `dryRun: "true"` in `argo/cronworkflow-reconcile.yaml` and apply it. Change it to `"false"` only when automatic restarts are intended.
 
 ## Rollout plan
 
-| Week | Do |
-| --- | --- |
-| 1 | Run `verify-all.sh` by hand. Fix the gate regexes and API paths against the real cluster. **No Argo yet.** |
-| 2 | Install Argo Workflows + RBAC. Submit one workflow with a single `gate` step. Confirm outputs and logs. |
-| 3 | Turn on the `CronWorkflow` with `DRY_RUN=true`. Compare its reports to what you actually did. |
-| 4 | Flip `DRY_RUN=false` for the one or two gates you have seen succeed repeatedly. Leave the rest report-only. |
-
-**Status 2026-09-18:** weeks 1 and 2 are done — the gates were validated by hand
-against the live testbed, the patterns re-derived from real logs, `gnbGate` is
-on, and the namespace split plus RBAC were corrected. The `CronWorkflow` has
-**not** been installed on the cluster; that remains a separate, deliberate step
-(week 3).
+The initial report-only validation is complete. **Status 2026-10-13:** Argo,
+the `ka6g-ops` WorkflowTemplate and the `ka6g-reconcile` CronWorkflow are
+installed in namespace `argo`. The CronWorkflow is configured for every 10
+minutes with `dryRun: "false"`; its first scheduled run was observed starting
+at 15:20 UTC. This enables automated restarts for supported gates, subject to
+the cooldown and per-target attempt budget above. It does not automatically
+repair every failure.
 
 ## Limitations — read before trusting this
 
 ### The O1 adapter and the crash gates
 
-> **Updated 2026-09-18:** the pod currently runs **one** container,
-> `ocudu-gnb`, with `ENABLE_OCUDU_O1=false`. The `ocudu-o1-adapter` and
-> `netconf-server` containers described below appear only with
-> `ENABLE_OCUDU_O1=true`, so the `gate:o1-adapter` arm and the mininet
-> O1-fallback vantage point are dormant rather than wrong.
+> **Updated 2026-10-13:** the O1-enabled OCUDU deployment has three containers
+> in the gNB pod: `ocudu-gnb`, `ocudu-o1-adapter` and `netconf-server`.
+> Container-state checks inspect all of them; gNB log and SCTP probes explicitly
+> exec into `ocudu-gnb`.
 
-With `ENABLE_OCUDU_O1=true` the pod also runs `ocudu-o1-adapter` and
-`netconf-server`. The adapter supplies the gNB config, so its health and the
- gNB's health are related but distinct — and the adapter crash-looping is an
-*expected* state while the O1 adaptation is being developed, not a runtime
-fault.
+The adapter supplies the gNB config, so its health and the gNB's health are
+related but distinct. The crash gates identify which container is failing;
+neither startup/configuration failure gate triggers automatic remediation.
 
 The gates therefore separate them deliberately: `gate:o1-adapter` (a sidecar
 will not start) is reported apart from `gate:gnb-crash` (the gNB itself will not
@@ -807,10 +836,11 @@ have scrolled away — which previously made the verdict flicker between
 `gate:gnb-crash` and the auto-remediated `gate:gnb-n2`. That flicker would have
 meant periodically bouncing a container that dies on startup every time.
 
-The practical consequence: the `CronWorkflow` stays opt-in (`install.sh` does
-not create it unless `INSTALL_CRON=true`) and ships with `dryRun: "true"`.
-Enable the loop only once its report-only output matches what you would have
-done by hand.
+The `CronWorkflow` remains opt-in (`install.sh` does not create it unless
+`INSTALL_CRON=true`). The reusable WorkflowTemplate defaults to
+`dryRun: "true"`, while the active CronWorkflow manifest overrides it to
+`"false"` so it can restart targets for supported gates. Set the override to
+`"true"` to pause automatic writes without uninstalling the schedule.
 
 ### The gNB gate is enabled and validated (2026-09-18)
 
@@ -872,7 +902,10 @@ metrics:
 so **`kubectl logs` on the gNB returns only the periodic metrics table** — there
 is no N2 or E2 text in it at all. Every check that read the pod's stdout was
 reading the wrong stream and could never pass. The gate reads the file via
-`kubectl exec` instead.
+`kubectl exec` into the `ocudu-gnb` container explicitly. The OCUDU pod also
+contains the `ocudu-o1-adapter` and `netconf-server` containers; the gNB log
+and SCTP probes must target the process container rather than rely on
+Kubernetes' default-container selection.
 
 That file reached **~74 GB in about 24 h**, flooded by
 `[OFH] missed incoming User-Plane uplink messages` warnings (one per symbol). It

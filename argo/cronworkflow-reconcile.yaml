@@ -2,11 +2,10 @@
 #
 # Apply with:  kubectl -n argo apply -f cronworkflow-reconcile.yaml
 #
-# SHIPS IN REPORT-ONLY MODE. The arguments below override the WorkflowTemplate
-# defaults, so the loop can be observed safely before it is allowed to act.
-# To enable acting, edit dryRun to "false" HERE and re-apply — deliberately a
-# file edit rather than a `kubectl patch`, so the change is reviewable in Git
-# and cannot be lost on the next re-apply.
+# The CronWorkflow runs in acting mode: dryRun=false allows supported gate
+# remediations to restart their targets. Set dryRun=true and re-apply to pause
+# automatic writes. The reusable WorkflowTemplate still defaults to dryRun=true
+# as a safety net for manually submitted workflows.
 #
 # Validate the gates by hand first:
 #     ops/scripts/verify-all.sh
@@ -42,11 +41,11 @@ spec:
   # If the controller was down, do not try to catch up on missed runs.
   startingDeadlineSeconds: 30
 
-  # Retention for the report-only observation period.
+  # Retain Workflow results for review and troubleshooting.
   #
-  # At the shipped limits (3/3) this loop kept about SIX MINUTES of history, and
+  # At the former limits (3/3) this loop kept about SIX MINUTES of history, and
   # the WorkflowTemplate's ttlStrategy deleted even that after an hour — so
-  # "run it in report-only mode for a few days" could not actually be done. The
+  # "review it for a few days" could not actually be done. The
   # verdicts and their detail live in each Workflow object (node output
   # parameters), so keeping the objects IS keeping the evidence.
   #
