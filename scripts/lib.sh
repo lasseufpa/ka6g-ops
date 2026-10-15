@@ -100,11 +100,6 @@ GNB_E2_FAIL_REGEX="${GNB_E2_FAIL_REGEX:-Failed to connect to Near-RT-RIC|E2 Setu
 # never converges, so gate:gnb-crash is deliberately NOT auto-remediated.
 GNB_CRASH_REGEX="${GNB_CRASH_REGEX:-(was not expected|Run with --help|terminate called|Segmentation fault|\[FATAL\]|Config file not found|unknown option)}"
 
-# A container that keeps restarting is not fixed by restarting it again. Once
-# the restart count reaches this, the gate treats it as a startup failure rather
-# than a transient one.
-GNB_RESTART_THRESHOLD="${GNB_RESTART_THRESHOLD:-3}"
-
 # Container names in the OCUDU pod. The gNB and the O1 adapter are separated by
 # name because they fail for completely different reasons, and during O1
 # adaptation work the adapter crash-looping is an expected state rather than a
@@ -423,10 +418,11 @@ max_restarts_in() {
     printf '%s' "$1" | sed -n 's/.*restarts=\([0-9]*\).*/\1/p' | sort -n | tail -n1
 }
 
-# failing_container <signals> — name of the first container that is failing to
-# start (fatal waiting reason, or restarts over the threshold), else empty.
+# failing_container <signals> — name of the first container that is currently
+# failing to start, else empty. Historical restart counts and last termination
+# reasons do not make a currently-ready container unhealthy.
 failing_container() {
-    local lines="$1" name restarts
+    local lines="$1" name line
 
     name=$(printf '%s' "$lines" \
         | grep -E 'waiting=(CrashLoopBackOff|RunContainerError|CreateContainerConfigError|ImagePullBackOff|ErrImagePull)' \
@@ -435,12 +431,12 @@ failing_container() {
 
     while IFS= read -r line; do
         [ -n "$line" ] || continue
-        case "$line" in *last=OOMKilled*) printf '%s' "${line%% *}"; return 0 ;; esac
-        restarts=$(printf '%s' "$line" | sed -n 's/.*restarts=\([0-9]*\).*/\1/p')
-        if [ "${restarts:-0}" -ge "$GNB_RESTART_THRESHOLD" ]; then
-            printf '%s' "${line%% *}"
-            return 0
-        fi
+        case "$line" in
+            *ready=false*last=OOMKilled*)
+                printf '%s' "${line%% *}"
+                return 0
+                ;;
+        esac
     done <<< "$lines"
 
     return 0

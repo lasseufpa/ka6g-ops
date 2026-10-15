@@ -829,9 +829,13 @@ will not start) is reported apart from `gate:gnb-crash` (the gNB itself will not
 start), and **neither is ever auto-remediated**, because a restart cannot fix a
 bad argument or a config mismatch — it just flaps.
 
-Container state is read from the kubelet (fatal waiting reason, restart count,
-`OOMKilled`), not from the log. A crash-looping container's log tail is an
-unstable signal — depending on when you look, the offending line may already
+Container state is read from the kubelet (current fatal waiting reason, or
+`OOMKilled` while the container is not ready), not from its cumulative restart
+count. A ready container remains eligible to pass the live N2/E2 checks no
+matter how many times it restarted in the past. Startup log signatures are
+considered only while the current gNB container is not ready, so old failures
+cannot keep a recovered gNB unhealthy. A crash-looping container's log tail is
+an unstable signal — depending on when you look, the offending line may already
 have scrolled away — which previously made the verdict flicker between
 `gate:gnb-crash` and the auto-remediated `gate:gnb-n2`. That flicker would have
 meant periodically bouncing a container that dies on startup every time.

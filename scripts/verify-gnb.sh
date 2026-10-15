@@ -73,7 +73,7 @@ gnb_e2_ok() { gnb_claims_e2; }
 #
 # Uses container state (stable) before the log (unstable — see pod_container_signals).
 crash_verdict() {
-    local lines culprit
+    local lines culprit gnb_ready
     lines=$(pod_container_signals "$NS_RAN" "$GNB_DEPLOY")
 
     log "container states:"
@@ -96,9 +96,23 @@ crash_verdict() {
         return 0
     fi
 
-    # Fall back to the log, which may or may not still hold the error. The
-    # bounded head window is the right place to look: a process that dies on
-    # startup writes its complaint in the first few hundred lines.
+    # Startup messages and restart counts are historical. Do not classify a
+    # currently-ready gNB as crashed because an earlier process exited badly.
+    gnb_ready=$(printf '%s\n' "$lines" | awk -v name="$GNB_CONTAINER_NAME" '
+        $1 == name {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^ready=/) {
+                    sub(/^ready=/, "", $i)
+                    print $i
+                    exit
+                }
+            }
+        }
+    ')
+    [ "$gnb_ready" = "true" ] && return 0
+
+    # A startup log signature is useful only while the current gNB container
+    # has not become ready; otherwise it may describe an old container run.
     if gnb_log_lines | grep -qEi -- "$GNB_CRASH_REGEX"; then
         printf 'gate:gnb-crash'
     fi
