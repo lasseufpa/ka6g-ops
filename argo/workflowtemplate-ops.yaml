@@ -1,6 +1,6 @@
 # The reusable ka6g ops workflows.
 #
-# Four templates, with one rule that makes the whole thing readable:
+# Five templates, with one rule that makes the whole thing readable:
 #
 #   gate            one check. NEVER fails the workflow — it reports a verdict
 #                   as an output parameter. This is what branching reads.
@@ -8,6 +8,9 @@
 #                   have to wait for it to work" mechanism. Marks the step
 #                   failed on exhaustion; every step that uses it sets
 #                   `continueOn: failed` so the flow still reaches assert-healthy.
+#   wait-short      the same, with a smaller attempt budget, for the checks whose
+#                   fix takes effect in seconds (the xApp re-sends on its own
+#                   timer). Keeps one slow gate from consuming the deadline.
 #   remediate       runs remediate.sh --auto, which re-derives the verdict from
 #                   live state and acts (owner first, then cachers). NEVER fails
 #                   the workflow.
@@ -36,7 +39,10 @@ spec:
   nodeSelector:
     kubernetes.io/hostname: ka6g-dev-wk01
 
-  # A stuck loop is worse than no loop. 30 min is generous for 4 gates + waits.
+  # A stuck loop is worse than no loop. 30 min is generous for 5 gates + waits.
+  # The CCC wait uses the short budget (6 attempts ≈ 5 min) precisely so that
+  # adding a second xApp does not make the deadline reachable: one full `wait`
+  # at 30s→2m backoff is already ~20 min, so two of them cannot both fit.
   activeDeadlineSeconds: 1800
   # Keep the Workflow OBJECT for days so per-gate verdicts and remediation
   # details remain available for review. They survive here as
@@ -89,6 +95,30 @@ spec:
       # ---------------------------------------------------------------------
       - name: gnbGate
         value: "true"
+      # ---------------------------------------------------------------------
+      # cccGate — controls whether the CCC (E2SM-CCC) slicing steps run.
+      #
+      # DEFAULT ON since 2026-10-17. The gate was validated against the live
+      # testbed before being enabled:
+      #
+      #   ./scripts/verify-ccc-xapp.sh          -> healthy
+      #                                           26 sends / 5m, each answered
+      #                                           with RICcontrolAcknowledge
+      #   one trial Workflow (dryRun=true)      -> check-ccc healthy INSIDE a
+      #                                           step pod, matching the host
+      #                                           verdict (no RBAC/kubeconfig
+      #                                           divergence)
+      #
+      # Turn it back off with "false" and re-apply to stop asserting CCC. With
+      # "false" the steps are skipped AND assert-healthy leaves the gate out of
+      # its script list, so a disabled gate cannot turn the workflow red.
+      #
+      # CCC is downstream of KPM either way: verify-ccc-xapp.sh runs the KPM
+      # gate first and answers `skipped` while that is unhealthy, so a CCC
+      # verdict is never the first failing gate.
+      # ---------------------------------------------------------------------
+      - name: cccGate
+        value: "true"
 
   templates:
 
@@ -96,12 +126,16 @@ spec:
     # reconcile — check, fix if needed, wait for it to come back, then assert.
     #
     # The order matters and is the whole point of this repository:
-    #   RIC internals  → (fix) → gNB → (fix) → xApp → assert
+    #   RIC internals  → (fix) → gNB → (fix) → xApp (KPM) → (fix) → CCC → assert
     #
     # The RIC comes first because a broken RIC is what makes the gNB's E2 look
     # fine while the node is invisible to the xApp. The gNB is checked after,
     # and verify-gnb.sh itself escalates to the RIC when the RIC is the broken
     # party, so we never bounce the gNB for a RIC fault.
+    #
+    # CCC comes last because it is downstream of the KPM xApp: it asks the KPM
+    # gate itself and answers `skipped` while that is unhealthy, so the first
+    # failing gate still names the layer to fix.
     # -----------------------------------------------------------------------
     - name: reconcile
       steps:
@@ -211,7 +245,44 @@ spec:
               parameters:
                 - {name: script, value: verify-xapp.sh}
 
-        # --- 5. the single decider -----------------------------------------
+        # --- 5. CCC slicing xApp (opt-in: see the cccGate parameter) --------
+        #
+        # A second xApp, and a different question: verify-xapp.sh asks whether
+        # KPM indications are being received and written; verify-ccc-xapp.sh
+        # asks whether a RICcontrolRequest is leaving the xApp and coming back
+        # acknowledged by the gNB. There is no subscription to check here.
+        #
+        # The KPM dependency is enforced inside the script, not with a `when`
+        # expression, so the same judgement is testable by hand:
+        #     ./scripts/verify-ccc-xapp.sh        # answers `skipped` if KPM is not healthy
+        #     CCC_REQUIRE_KPM=0 ./scripts/verify-ccc-xapp.sh
+        - - name: check-ccc
+            template: gate
+            when: "{{workflow.parameters.cccGate}} == true"
+            arguments:
+              parameters:
+                - {name: script, value: verify-ccc-xapp.sh}
+
+        - - name: fix-ccc
+            template: remediate
+            # `skipped` is not acted on: it means KPM is unhealthy (or CCC is
+            # deliberately disabled), and remediation already ran for the gate
+            # that reported it.
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped'"
+
+        - - name: settle-ccc
+            # wait-short, not wait: a restarted xApp re-sends within
+            # test_interval_seconds (10 s), so the long backoff would only
+            # spend the workflow's deadline.
+            template: wait-short
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-ccc-xapp.sh}
+
+        # --- 6. the single decider -----------------------------------------
         - - name: assert-healthy
             template: assert-healthy
 
@@ -295,6 +366,39 @@ spec:
             defaultMode: 0755
 
     # -----------------------------------------------------------------------
+    # wait-short — same contract as `wait`, smaller budget.
+    #
+    # The full `wait` (12 attempts, 30s..2m) is roughly 20 minutes when every
+    # attempt fails, which is most of activeDeadlineSeconds on its own. That is
+    # right for a layer that needs a rollout, and wrong for the xApps, which
+    # re-send on their own timer within seconds of a restart. Six attempts at
+    # 30s..1m is about 5 minutes — enough to ride out a restart, small enough
+    # that a permanently broken CCC cannot consume the whole loop.
+    # -----------------------------------------------------------------------
+    - name: wait-short
+      inputs:
+        parameters:
+          - name: script
+      retryStrategy:
+        limit: "6"
+        retryPolicy: Always
+        backoff:
+          duration: "30s"
+          maxDuration: "1m"
+      container:
+        image: "{{workflow.parameters.image}}"
+        command: [/bin/bash, -c]
+        args:
+          - "bash /scripts/{{inputs.parameters.script}}"
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap:
+            name: ka6g-ops-scripts
+            defaultMode: 0755
+
+    # -----------------------------------------------------------------------
     # remediate — re-derive the verdict from live state, then act on it.
     #
     # --auto rather than the verdict captured by check-*: by the time this step
@@ -337,9 +441,10 @@ spec:
     # assert-healthy — final recheck and last-mile recovery.
     #
     # Checks the verifiable gates only. verify-gnb.sh is included when gnbGate
-    # is enabled, so a disabled gNB gate cannot turn the workflow red. State
-    # can change between the earlier gate/remediation steps and this recheck;
-    # when it does, remediate once from fresh state and retry the full set.
+    # is enabled and verify-ccc-xapp.sh when cccGate is, so a disabled gate
+    # cannot turn the workflow red. State can change between the earlier
+    # gate/remediation steps and this recheck; when it does, remediate once
+    # from fresh state and retry the full set.
     # -----------------------------------------------------------------------
     - name: assert-healthy
       outputs:
@@ -361,6 +466,11 @@ spec:
               scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-xapp.sh"
             else
               scripts="verify-core.sh verify-ric.sh verify-xapp.sh"
+            fi
+            # CCC after the KPM xApp: it defers to that gate, so the first
+            # non-healthy line in the summary names the layer to fix.
+            if [ "{{workflow.parameters.cccGate}}" = "true" ]; then
+              scripts="$scripts verify-ccc-xapp.sh"
             fi
             scripts="$scripts verify-mininet.sh"
             while true; do

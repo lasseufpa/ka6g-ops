@@ -40,6 +40,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-gnb.sh"
 # shellcheck source=verify-xapp.sh
 . "${SCRIPT_DIR}/verify-xapp.sh"
+# shellcheck source=verify-ccc-xapp.sh
+. "${SCRIPT_DIR}/verify-ccc-xapp.sh"
 
 DRY_RUN="${DRY_RUN:-true}"
 MIN_RESTART_INTERVAL="${MIN_RESTART_INTERVAL:-300}"
@@ -328,6 +330,40 @@ remediate() {
             run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"
             ;;
 
+        # --- CCC slicing xApp ------------------------------------------------
+        # A second xApp, and a second leaf. It is judged only when the KPM gate
+        # is healthy (verify-ccc-xapp.sh answers `skipped` otherwise), so a CCC
+        # verdict here already means the layers above it are fine.
+        gate:ccc|gate:ccc-control)
+            log "gate '$1': CCC xApp is a leaf -> restart the CCC xApp only"
+            run "$NS_RICXAPP:deploy:$CCC_XAPP_DEPLOY"
+            ;;
+
+        # Everything below means the request left the xApp and the gNB did not
+        # honour it. Restarting CCC cannot change that answer, so it is reported
+        # rather than acted on — the same rule as gate:gnb-crash.
+        gate:ccc-deps)
+            log_err "gate 'ccc-deps': the CCC xApp pod is not running."
+            log_err "It is deployed with dms_cli, not by a plain Deployment:"
+            log_err "  dms_cli install ccc-python 1.0.0 ricxapp --overridefile override-values.yaml"
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        gate:ccc-discovery)
+            log_err "gate 'ccc-discovery': the gNB does not advertise E2SM-CCC for the target node."
+            log_err "Check that controls.ccc_slicing.inventoryName is a CONNECTED DU in the SDL"
+            log_err "and that the OCUDU build carries E2SM-CCC (OID 1.3.6.1.4.1.53148.1.6.2.4)."
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        gate:ccc-ack|gate:ccc-failure)
+            log_err "gate '$1': the gNB ignored or rejected E2SM-CCC control."
+            log_err "The request left the xApp, so this is e2term or RAN side:"
+            log_err "  kubectl -n $NS_RICPLT logs deploy/<e2term> --tail=50 | grep 'Successful Outcome 4'"
+            log_err "Also verify cell.mcc/mnc/nrCellIdentity match the configured cell."
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
         # --- core -------------------------------------------------------------
         # Restarting the AMF drops the NGAP association, so the gNB must redo
         # NG setup afterwards.
@@ -424,11 +460,14 @@ remediate() {
 #   gnb    — its own N2/E2 view; escalates to the RIC internally when the RIC
 #            is the broken party (see verify-gnb.sh)
 #   ric    — internal health + corroboration of the gNB's claim
-#   xapp   — the last hop
+#   xapp   — the KPM xApp, the last hop of the indication path
+#   ccc    — downstream of KPM, so it is asked LAST and answers `skipped` while
+#            KPM is unhealthy; without it here, --auto would report "nothing to
+#            remediate" while the CCC gate is the one failing.
 # ---------------------------------------------------------------------------
 auto_gate() {
     local v
-    for v in "$(core_gate)" "$(gnb_gate)" "$(ric_gate)" "$(xapp_gate)"; do
+    for v in "$(core_gate)" "$(gnb_gate)" "$(ric_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
         if [ "$v" != "$V_HEALTHY" ]; then
             printf '%s' "$v"
             return 0

@@ -140,7 +140,20 @@ GNB_E2_EXPECTED_NODE_PREFIXES="${GNB_E2_EXPECTED_NODE_PREFIXES:-gnb_ gnbc_ gnbd_
 # failed attempt is tolerated while the xApp's retry/reconciliation runs.
 XAPP_SUB_FAILURE_WINDOW="${XAPP_SUB_FAILURE_WINDOW:-5m}"
 XAPP_SUB_FAILURE_THRESHOLD="${XAPP_SUB_FAILURE_THRESHOLD:-3}"
-XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-5m}"
+# The KPM xApp flushes XAPP_HEALTH every 60 s and labels an interval with no
+# indications NO_INDICATIONS, so the gap between two OK reports is normally
+# 60 s but grows to several intervals during an indication burst boundary.
+#
+# Measured on the live testbed over 3 h (2026-10-17): worst gap between OK
+# reports was 240 s for each E2 function prefix. At the previous 5m default
+# that left 60 s of margin, and a window landing just after a 4-minute gap
+# reported gate:xapp-health for a perfectly healthy xApp — observed once in a
+# trial Workflow at 19:03 and gone again two minutes later. 10m leaves 2.5x
+# margin. The cost is detection latency: a KPM xApp that stops writing metrics
+# is reported up to 10m later, which matches the CronWorkflow's 10-minute
+# period. A dead pod is still caught immediately by the pod check, and repeated
+# subscription failures are still judged on their own 5m window.
+XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-10m}"
 
 # SDL key namespaces — VERIFIED on the live testbed (see README):
 #   {e2Manager},RAN:<inventoryName>   one key per E2 node the RIC has registered

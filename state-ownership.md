@@ -20,10 +20,17 @@ The ordering of restarts in this testbed is not a convention. It falls out of
 | `ricplt-dbaas` (SDL/Redis) | **the SDL** — where the xApp reads E2 node state | `e2mgr` writes into it | every xApp reading the SDL |
 | `ricplt-submgr` | E2 subscriptions | `e2mgr` / SDL | xApp subscriptions |
 | `ran/ocudu-gnb` | its N2/E2 associations, radio state | core (N2), RIC (E2) | — (leaf) |
-| `ricxapp/hw-python` | its subscription bookkeeping | SDL | — (leaf) |
+| `ricxapp/hw-python` (KPM) | its subscription bookkeeping | SDL | — (leaf) |
+| `ricxapp/ccc-python` (CCC) | its slice-ratio bookkeeping and pending control requests | SDL (E2 node list), KPM metrics | — (leaf) |
 
-Leaves are `ocudu-gnb` and the xApp: nothing caches *their* state, so restarting
-a leaf never cascades.
+Leaves are `ocudu-gnb` and both xApps: nothing caches *their* state, so
+restarting a leaf never cascades.
+
+The two xApps are not peers, though. CCC is **downstream of KPM**: KPM is its
+data source in dynamic mode and the evidence that the E2 node is registered in
+either mode. That is why `verify-ccc-xapp.sh` runs the KPM gate first and
+answers `skipped` rather than blaming CCC, and why the workflow places its
+steps after the KPM ones.
 
 ## The chain, and where it breaks
 
@@ -69,13 +76,20 @@ Checked in order; the **first failing gate** determines the action.
 | ❌ | — | — | — | `gate:gnb-*` / `gate:core-*` → gNB or core; **do not touch the RIC** |
 | pod absent | — | — | — | `gate:deps` → report only, never auto-remediate |
 
+`gate:ccc*` sits one hop further down the same chain: CCC is a leaf like KPM, so
+`gate:ccc` / `gate:ccc-control` restart only the CCC Deployment. The remaining
+CCC verdicts (`discovery`, `ack`, `failure`) mean the request left the xApp and
+the *gNB* did not honour it — restarting CCC cannot change that answer, so they
+are reported, not acted on. Because the CCC gate defers to KPM, a CCC verdict is
+never the first failing gate in a run.
+
 Fail-fast on the **highest** layer first — the opposite of debugging
 bottom-up from whichever log you happened to read.
 
 ## Where this is implemented
 
-* `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-xapp.sh`
-  — produce the gates above.
+* `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-xapp.sh`,
+  `verify-ccc-xapp.sh` — produce the gates above.
 * `scripts/remediate.sh` — the executable form of the matrix. **This file is the
   source of truth** for the actual cascade; the table above is documentation.
   If they disagree, the script wins — fix the table.

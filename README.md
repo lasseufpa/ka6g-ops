@@ -53,9 +53,31 @@ writes is not reported healthy. A small number of subscription failures is
 tolerated while retry/reconciliation runs. The default threshold is three
 distinct failed attempts within five minutes; `XAPP_SUB_FAILURE_THRESHOLD` and
 `XAPP_SUB_FAILURE_WINDOW` can override it. Health summaries are checked over
-the most recent five minutes by default; `XAPP_HEALTH_WINDOW` can override it.
+the most recent ten minutes by default; `XAPP_HEALTH_WINDOW` can override it.
+Ten, not five: the xApp flushes `XAPP_HEALTH` every 60 s and marks intervals
+with no indications `NO_INDICATIONS`, and the measured worst gap between two
+`OK` reports on this testbed is 240 s. A five-minute window left only a minute
+of margin and reported a healthy xApp as `gate:xapp-health` when it happened to
+land just after such a gap.
 The final Argo assertion stores its per-gate verdicts and diagnostic details in
 the Workflow node output, so failures remain inspectable after step-pod cleanup.
+
+`verify-ccc-xapp.sh` covers the second xApp, the E2SM-CCC slicing controller, and
+asks a different question: not "are indications arriving" but "is a
+`RICcontrolRequest` leaving the xApp and coming back acknowledged by the gNB".
+CCC does not subscribe to E2, so there is no subscription to check and no
+`XAPP_HEALTH` marker to parse; the gate uses the control-loop vocabulary
+(`control sent successfully to <meid>`, `CCC Control ACK from <meid>`) and
+distinguishes four faults that need four different fixes: the gNB does not
+advertise E2SM-CCC (`gate:ccc-discovery`), the send never leaves the xApp
+(`gate:ccc-control`), it leaves but is not acknowledged (`gate:ccc-ack`), or it
+is acknowledged with rejected policies / answered with `RICcontrolFailure`
+(`gate:ccc-failure`). It is downstream of KPM and says so: the KPM gate runs
+first, and a non-healthy KPM verdict makes this gate answer `skipped` rather
+than blame CCC for a fault above it. In dynamic mode (`test_mode: false`) there
+is no periodic send, so the gate accepts a healthy KPM→CCC data path with no
+control action as `healthy` — and when it can see neither activity nor a
+lifecycle marker, it answers `unknown` instead of guessing.
 
 ## The restart rule
 
@@ -83,6 +105,7 @@ ops/
 │   ├── verify-gnb.sh               # gates: gNB pod, N2 attach, E2 setup
 │   ├── verify-mininet.sh           # gate: emulated transport (OVS + ONOS), conditional
 │   ├── verify-xapp.sh              # gate: xApp process + E2 subscription
+│   ├── verify-ccc-xapp.sh          # gates: E2SM-CCC control send + acknowledgement
 │   ├── verify-all.sh               # run every gate locally, print a summary
 │   ├── gate-matrix.sh              # every gate as one diffable line (host vs pod)
 │   ├── preflight.sh                # can this stack actually apply actions? (read-only)
@@ -122,6 +145,11 @@ gate:e2mgr       # the gNB claims E2 ok but one or more expected RIC nodes are n
 gate:sdl         # the SDL is unreachable, or e2mgr has the node but never wrote it
 gate:xapp-sub    # an xApp subscription target repeatedly fails
 gate:xapp-health # an E2 function has no recent successful indication/metric writes
+gate:ccc-deps       # the CCC xApp pod is not running — never auto-remediated
+gate:ccc-discovery  # the gNB does not advertise E2SM-CCC for the target node
+gate:ccc-control    # CCC cannot send, or is enabled but produced no activity
+gate:ccc-ack        # control left the xApp, the gNB never acknowledged it
+gate:ccc-failure    # RICcontrolFailure, or an ACK reporting rejected policies
 gate:deps        # a required pod is not running at all — never auto-remediated
 
 gate:mininet-mode     # gNB and core NADs disagree about the topology

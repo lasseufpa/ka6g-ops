@@ -23,6 +23,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-mininet.sh"
 # shellcheck source=verify-xapp.sh
 . "${SCRIPT_DIR}/verify-xapp.sh"
+# shellcheck source=verify-ccc-xapp.sh
+. "${SCRIPT_DIR}/verify-ccc-xapp.sh"
 
 rc=0
 declare -a NAMES=() RESULTS=()
@@ -46,6 +48,9 @@ record "gnb"         "$(gnb_gate)"
 record "ric"         "$(ric_gate)"
 record "mininet"     "$(mininet_gate)"
 record "xapp"        "$(xapp_gate)"
+# After xapp on purpose: CCC defers to the KPM gate, so the KPM line above is
+# the one to act on when both are unhappy.
+record "ccc"         "$(ccc_gate)"
 
 echo >&2
 echo "gate      verdict" >&2

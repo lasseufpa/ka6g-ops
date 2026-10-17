@@ -43,6 +43,10 @@ RUNS=(
     "verify-gnb.sh|"
     "verify-ric.sh|"
     "verify-xapp.sh|"
+    # CCC is a second xApp with its own gate, and it runs the KPM gate first.
+    # Its line is therefore also a second, independent reading of the KPM
+    # verdict — if the two disagree inside a pod, the matrix shows it twice.
+    "verify-ccc-xapp.sh|"
     "verify-mininet.sh|"
     # The transport gate skips itself unless the evidence points at the fabric,
     # so force one run. It is the only way to exercise the NAD reads and the
