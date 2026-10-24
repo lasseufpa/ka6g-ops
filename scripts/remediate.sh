@@ -38,6 +38,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # verify-gnb.sh pulls in verify-core.sh and verify-ric.sh.
 # shellcheck source=verify-gnb.sh
 . "${SCRIPT_DIR}/verify-gnb.sh"
+# shellcheck source=verify-influx.sh
+. "${SCRIPT_DIR}/verify-influx.sh"
 # shellcheck source=verify-xapp.sh
 . "${SCRIPT_DIR}/verify-xapp.sh"
 # shellcheck source=verify-ccc-xapp.sh
@@ -92,11 +94,19 @@ may_apply() {
 # For unattended operation that is unacceptable, so each target carries a small
 # durable budget in an annotation on the resource itself:
 #
-#   ka6g-testbed/restart-budget: "<first-attempt-epoch> <count>"
+#   ka6g-testbed/restart-budget: "<first-attempt-epoch> <count> <fault>"
 #
 # After MAX_ATTEMPTS within ATTEMPT_WINDOW the remediator refuses and reports
 # "needs a human" (exit 3). The window resets the budget by itself, so a fault
 # that recurs next week starts clean rather than being blocked forever.
+#
+# The third field is the FAULT SIGNATURE (the gate verdict that caused the
+# attempt). Without it, a target that spent its budget on one fault is blocked
+# for the whole window even after the fault changes — which is exactly how the
+# xApp ended up stuck at 3/3 for an InfluxDB problem it never owned. A
+# different signature now starts a fresh budget; a missing signature (an
+# annotation written by an older version) is adopted without spending a
+# restart. That removes the manual `--reset-budget` step from the common case.
 #
 # Stored on the resource, not in a ConfigMap, for two reasons: it needs no extra
 # RBAC (we already have `patch` on exactly these resources), and it cannot drift
@@ -111,19 +121,21 @@ budget_read() {  # <ns> <kind> <name> -> "<first> <count>" or empty
         -o jsonpath="{.metadata.annotations['ka6g-testbed/restart-budget']}" 2>/dev/null
 }
 
-budget_write() {  # <ns> <kind> <name> <first> <count>
+budget_write() {  # <ns> <kind> <name> <first> <count> <fault>
     kubectl -n "$1" annotate --overwrite "$2/$3" \
-        "${BUDGET_ANNOTATION}=$4 $5" >/dev/null 2>&1
+        "${BUDGET_ANNOTATION}=$4 $5 $6" >/dev/null 2>&1
 }
 
-# budget_check <ns> <kind> <name> — prints "<first> <next-count>"; returns 1
-# when the budget is spent.
+# budget_check <ns> <kind> <name> <fault> — prints "<first> <next-count>";
+# returns 1 when the budget is spent.
 budget_check() {
-    local ns="$1" kind="$2" name="$3" raw first=0 count=0 now
+    local ns="$1" kind="$2" name="$3" fault="$4" raw first=0 count=0 prev="" now
     now=$(date +%s)
     raw=$(budget_read "$ns" "$kind" "$name")
     if [ -n "$raw" ]; then
-        first="${raw%% *}"; count="${raw##* }"
+        # Format: "<first> <count> [<fault>]". `read` tolerates the missing
+        # third field in annotations written by an older version.
+        read -r first count prev _ <<< "$raw"
         case "$first" in ''|*[!0-9]*) first=0 ;; esac
         case "$count" in ''|*[!0-9]*) count=0 ;; esac
     fi
@@ -131,10 +143,26 @@ budget_check() {
         first=$now
         count=0
     fi
+
+    # A different fault is a different problem: give it a fresh budget instead
+    # of refusing to act because an unrelated fault already used the attempts.
+    # An empty `prev` is an annotation from before this field existed; adopt
+    # the new signature (once) so an upgrade cannot strand a target at N/N.
+    if [ "${prev:-}" != "${fault:-}" ]; then
+        if [ -n "${prev:-}" ]; then
+            log_warn "$ns/$kind/$name: fault changed ('${prev}' -> '${fault}') — starting a fresh attempt budget"
+        elif [ "$count" -gt 0 ]; then
+            log_warn "$ns/$kind/$name: legacy budget without a fault signature — adopting '${fault}'"
+        fi
+        first=$now
+        count=0
+    fi
+
     if [ "$count" -ge "$MAX_ATTEMPTS" ]; then
-        log_err "$ns/$kind/$name: attempt budget spent (${count}/${MAX_ATTEMPTS} within $(( now - first ))s)"
+        log_err "$ns/$kind/$name: attempt budget spent for '${fault}' (${count}/${MAX_ATTEMPTS} within $(( now - first ))s)"
         log_err "Restarting it has not fixed the fault ${count} times; a ${MAX_ATTEMPTS}th will not either."
-        log_err "Fix the cause, then: $0 --reset-budget $ns:$kind:$name"
+        log_err "Fix the cause; the budget clears itself if the fault signature changes."
+        log_err "To force a retry now: $0 --reset-budget $ns:$kind:$name"
         return 1
     fi
     printf '%s %s' "$first" "$(( count + 1 ))"
@@ -232,10 +260,13 @@ restart_target() {
     # no budget, a persistent fault would be restarted again on every single pass,
     # politely, forever. The budget is what makes "it did not work" a state the
     # system can reach.
-    if ! budget=$(budget_check "$ns" "$kind" "$name"); then
+    #
+    # The current gate is the FAULT SIGNATURE: a different fault resets the
+    # count, so one unrelated failure cannot block remediation forever.
+    if ! budget=$(budget_check "$ns" "$kind" "$name" "${REMEDIATE_GATE:-unknown}"); then
         return 3
     fi
-    bfirst="${budget%% *}"; bcount="${budget##* }"
+    read -r bfirst bcount <<< "$budget"
 
     if [ "$DRY_RUN" = "true" ]; then
         log "[DRY-RUN] would restart $ns/$kind/$name (attempt ${bcount}/${MAX_ATTEMPTS} in this window)"
@@ -254,7 +285,7 @@ restart_target() {
     # Recorded BEFORE acting: if the restart hangs or the pod dies part-way
     # through, the attempt still counts, so a hanging restart cannot loop
     # forever either.
-    budget_write "$ns" "$kind" "$name" "$bfirst" "$bcount"
+    budget_write "$ns" "$kind" "$name" "$bfirst" "$bcount" "${REMEDIATE_GATE:-unknown}"
     if ! kubectl -n "$ns" rollout restart "$kind/$name" >&2; then
         log_err "rollout restart failed for $ns/$kind/$name"
         return 1
@@ -293,6 +324,11 @@ run() {
 # The matrix
 # ---------------------------------------------------------------------------
 remediate() {
+    # Recorded on the attempt budget so that a target restarted to exhaustion
+    # for one fault is not blocked when a DIFFERENT fault appears. It is also
+    # the only state `run`/`restart_target` need, so it is passed implicitly
+    # rather than threaded through every call site.
+    REMEDIATE_GATE="$1"
     case "$1" in
         # --- RIC internals ---------------------------------------------------
         # e2term and e2mgr both own E2 state (SCTP associations / node registry).
@@ -327,6 +363,35 @@ remediate() {
 
         gate:xapp|gate:xapp-sub|gate:xapp-health)
             log "gate '$1': xApp is a leaf -> restart the xApp only"
+            run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"
+            ;;
+
+        # --- InfluxDB: a real dependency of the KPM xApp ---------------------
+        #
+        # The xApp gate reports `gate:xapp-influx` when the indication path
+        # progressed but the points never landed. The write target owns that
+        # state, so the DB is restarted and the xApp's budget is untouched.
+        #
+        # This arm must be reachable ONLY when the InfluxDB gate itself is
+        # healthy: `--auto` evaluates influx_gate BEFORE xapp_gate, so a
+        # DB-wide fault is attributed to gate:influx-write first. Reaching
+        # gate:xapp-influx therefore means "InfluxDB answers normally but this
+        # xApp's client cannot write" — a wedged client connection, which a
+        # restart of the xApp does fix.
+        gate:influx-write)
+            log "gate '$1': InfluxDB owns the write path -> restart the DB (WAL is replayed)"
+            run "$NS_DB:sts:$INFLUXDB_STS"
+            ;;
+
+        gate:influx-deps)
+            log_err "gate 'influx-deps': the InfluxDB StatefulSet is not ready."
+            log_err "If it is crash-looping a restart will not help — check its PVC and logs:"
+            log_err "  kubectl -n $NS_DB describe pod -l app.kubernetes.io/name=$INFLUXDB_STS"
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        gate:xapp-influx)
+            log "gate '$1': InfluxDB is healthy but this xApp cannot write -> restart the xApp"
             run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"
             ;;
 
@@ -460,6 +525,9 @@ remediate() {
 #   gnb    — its own N2/E2 view; escalates to the RIC internally when the RIC
 #            is the broken party (see verify-gnb.sh)
 #   ric    — internal health + corroboration of the gNB's claim
+#   influx — the KPM xApp's write target. BEFORE the xApp, so a DB-wide fault
+#            is never misattributed to the xApp (which is what made the loop
+#            restart the xApp three times for an InfluxDB stall on 2026-10-24)
 #   xapp   — the KPM xApp, the last hop of the indication path
 #   ccc    — downstream of KPM, so it is asked LAST and answers `skipped` while
 #            KPM is unhealthy; without it here, --auto would report "nothing to
@@ -467,7 +535,7 @@ remediate() {
 # ---------------------------------------------------------------------------
 auto_gate() {
     local v
-    for v in "$(core_gate)" "$(gnb_gate)" "$(ric_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
+    for v in "$(core_gate)" "$(gnb_gate)" "$(ric_gate)" "$(influx_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
         if [ "$v" != "$V_HEALTHY" ]; then
             printf '%s' "$v"
             return 0

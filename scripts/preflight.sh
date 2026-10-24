@@ -75,7 +75,7 @@ if ! kubectl version >/dev/null 2>&1; then
 fi
 ok "kubectl can reach the cluster"
 
-for ns in "$NS_RAN" "$NS_CORE" "$NS_TP" "$NS_RICPLT" "$NS_RICXAPP" "$NS_OPS"; do
+for ns in "$NS_RAN" "$NS_CORE" "$NS_TP" "$NS_RICPLT" "$NS_RICXAPP" "$NS_DB" "$NS_OPS"; do
     if ns_exists "$ns"; then
         ok "namespace $ns exists"
     else
@@ -250,6 +250,10 @@ RBAC_MATRIX=(
     "${NS_RICXAPP}|get|pods|"
     "${NS_RICXAPP}|get|pods/log|"
     "${NS_RICXAPP}|patch|deployments|restart the xApp"
+    "${NS_DB}|get|pods|InfluxDB readiness for the xApp's write-target gate"
+    "${NS_DB}|get|pods/log|"
+    "${NS_DB}|create|pods/exec|verify-influx.sh probes /metrics from inside the pod on a host run"
+    "${NS_DB}|patch|statefulsets|restart influxdb2 for gate:influx-write"
 )
 
 for entry in "${RBAC_MATRIX[@]}"; do

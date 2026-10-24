@@ -104,6 +104,7 @@ ops/
 │   ├── verify-ric.sh               # gates: e2term / e2mgr / sdl / submgr
 │   ├── verify-gnb.sh               # gates: gNB pod, N2 attach, E2 setup
 │   ├── verify-mininet.sh           # gate: emulated transport (OVS + ONOS), conditional
+│   ├── verify-influx.sh            # gate: InfluxDB write path (the xApp's target)
 │   ├── verify-xapp.sh              # gate: xApp process + E2 subscription
 │   ├── verify-ccc-xapp.sh          # gates: E2SM-CCC control send + acknowledgement
 │   ├── verify-all.sh               # run every gate locally, print a summary
@@ -145,6 +146,10 @@ gate:e2mgr       # the gNB claims E2 ok but one or more expected RIC nodes are n
 gate:sdl         # the SDL is unreachable, or e2mgr has the node but never wrote it
 gate:xapp-sub    # an xApp subscription target repeatedly fails
 gate:xapp-health # an E2 function has no recent successful indication/metric writes
+gate:xapp-influx # indications decode, but the points do not land in InfluxDB
+                 # (a DEPENDENCY verdict: the DB owns the write path)
+gate:influx-deps  # the InfluxDB StatefulSet is not ready — never auto-remediated
+gate:influx-write # the storage engine is aborting/stalling writes (timeouts)
 gate:ccc-deps       # the CCC xApp pod is not running — never auto-remediated
 gate:ccc-discovery  # the gNB does not advertise E2SM-CCC for the target node
 gate:ccc-control    # CCC cannot send, or is enabled but produced no activity
@@ -781,14 +786,24 @@ The attempt budget is the one worth understanding. It is stored on the resource
 itself:
 
 ```
-ka6g-testbed/restart-budget: "<first-attempt-epoch> <count>"
+ka6g-testbed/restart-budget: "<first-attempt-epoch> <count> <fault-signature>"
 ```
 
 so it needs no extra RBAC and cannot drift from the thing it describes. After 3
 attempts within an hour, the remediator refuses and exits **3 = needs a human**
 rather than restarting again. It is written *before* the restart, so a restart
 that hangs still counts. The window resets the budget by itself, so a fault that
-recurs next week starts clean. After you fix the underlying cause:
+recurs next week starts clean.
+
+The third field is the gate verdict that caused the attempt. **A different
+fault starts a fresh budget**: without it, a target that exhausted 3/3 on one
+problem stays blocked for the whole hour even after the problem changes. That
+is how the KPM xApp ended up stuck at 3/3 for an InfluxDB outage it did not
+own (2026-10-24), which required a human to run `--reset-budget`. An annotation
+written by an older version (no third field) is adopted without spending a
+restart, so the upgrade unblocks by itself.
+
+A manual reset is still available after fixing an underlying cause:
 
 ```bash
 ./remediate.sh --reset-budget ran:deploy:ocudu-gnb
@@ -817,6 +832,9 @@ human (no automated action for that gate, or the budget is spent).
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
 | `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
 | `gate:xapp-sub`, `gate:xapp-health` | restart the xApp | Leaf. |
+| `gate:influx-write` | restart `database/influxdb2` | The storage engine owns the wedged write path; replaying the WAL clears it. |
+| `gate:xapp-influx` | restart the xApp | Only reached when the InfluxDB gate is **healthy** (it is evaluated first), i.e. a wedged client connection rather than a DB fault. |
+| `gate:influx-deps` | **never** | The DB is not deployed/ready — a deployment problem, not a hang. |
 | `gate:gnb-crash`, `gate:o1-adapter` | **never** | A restart cannot fix a bad argument or a config mismatch; it would flap. |
 | `gate:deps` | **never** | Nothing is running — a deployment problem, not a hang. |
 | `gate:mininet-*` | **never (yet)** | The topology is rebuilt from a `hostPath` tree at pod start; a blind restart may hurt. Promote `gate:mininet-path` first, after watching it fix things more than once. |

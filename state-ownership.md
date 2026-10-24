@@ -20,7 +20,8 @@ The ordering of restarts in this testbed is not a convention. It falls out of
 | `ricplt-dbaas` (SDL/Redis) | **the SDL** — where the xApp reads E2 node state | `e2mgr` writes into it | every xApp reading the SDL |
 | `ricplt-submgr` | E2 subscriptions | `e2mgr` / SDL | xApp subscriptions |
 | `ran/ocudu-gnb` | its N2/E2 associations, radio state | core (N2), RIC (E2) | — (leaf) |
-| `ricxapp/hw-python` (KPM) | its subscription bookkeeping | SDL | — (leaf) |
+| `database/influxdb2` | **the KPM metric store** — its WAL and TSM shards / write path | — | nothing reads it back into the RAN path, but the xApp's long-lived write client holds its connections |
+| `ricxapp/hw-python` (KPM) | its subscription bookkeeping | SDL, **InfluxDB (write target)** | — (leaf) |
 | `ricxapp/ccc-python` (CCC) | its slice-ratio bookkeeping and pending control requests | SDL (E2 node list), KPM metrics | — (leaf) |
 
 Leaves are `ocudu-gnb` and both xApps: nothing caches *their* state, so
@@ -83,13 +84,32 @@ the *gNB* did not honour it — restarting CCC cannot change that answer, so the
 are reported, not acted on. Because the CCC gate defers to KPM, a CCC verdict is
 never the first failing gate in a run.
 
+### The metric path is a second chain
+
+```
+gNB --E2/KPM--> e2term --RMR--> xApp --HTTP /api/v2/write--> database/influxdb2
+```
+
+Only the last hop is judged by `verify-influx.sh`, but it is a real hop: when
+the storage engine stalls (its `--storage-write-timeout` is 10 s), every write
+is aborted while *every* signal on the E2 path stays green — indications are
+received, decoded, and forwarded via RMR, and the xApp's own `status` can even
+read `OK`. The xApp gate then reports `gate:xapp-influx` (indications progressed,
+points did not land), and `remediate.sh` restarts **InfluxDB**, not the xApp.
+
+`verify-influx.sh` is evaluated **before** `verify-xapp.sh` everywhere
+(`--auto`, `assert-healthy`, `verify-all.sh`, `gate-matrix.sh`) so a DB-wide
+fault is never attributed to the xApp. Reaching `gate:xapp-influx` therefore
+means the DB answered normally in the same pass — a wedged client connection,
+which restarting the xApp does fix.
+
 Fail-fast on the **highest** layer first — the opposite of debugging
 bottom-up from whichever log you happened to read.
 
 ## Where this is implemented
 
-* `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-xapp.sh`,
-  `verify-ccc-xapp.sh` — produce the gates above.
+* `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-influx.sh`,
+  `verify-xapp.sh`, `verify-ccc-xapp.sh` — produce the gates above.
 * `scripts/remediate.sh` — the executable form of the matrix. **This file is the
   source of truth** for the actual cascade; the table above is documentation.
   If they disagree, the script wins — fix the table.

@@ -42,6 +42,9 @@ RUNS=(
     "verify-core.sh|"
     "verify-gnb.sh|"
     "verify-ric.sh|"
+    # InfluxDB is the KPM xApp's write target. Its line must appear BEFORE the
+    # xApp line so a DB fault is visibly attributed here, not to the xApp.
+    "verify-influx.sh|"
     "verify-xapp.sh|"
     # CCC is a second xApp with its own gate, and it runs the KPM gate first.
     # Its line is therefore also a second, independent reading of the KPM

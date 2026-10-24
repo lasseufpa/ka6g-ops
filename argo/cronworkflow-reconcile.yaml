@@ -7,6 +7,14 @@
 # automatic writes. The reusable WorkflowTemplate still defaults to dryRun=true
 # as a safety net for manually submitted workflows.
 #
+# Supported restarts are the ordered actions in ops/remediate.sh. Since
+# 2026-10-24 that includes the InfluxDB StatefulSet: a wedged storage engine
+# makes every KPM write fail while the whole E2 path reports healthy, and the
+# gate now attributes that to `gate:influx-write` instead of restarting the
+# xApp. Every action is still bounded by the cooldown and the per-target
+# attempt budget, and the budget resets by itself when the fault signature
+# changes — so a recovered testbed does not need a manual `--reset-budget`.
+#
 # Validate the gates by hand first:
 #     ops/scripts/verify-all.sh
 apiVersion: argoproj.io/v1alpha1

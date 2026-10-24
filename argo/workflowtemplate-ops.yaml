@@ -39,11 +39,14 @@ spec:
   nodeSelector:
     kubernetes.io/hostname: ka6g-dev-wk01
 
-  # A stuck loop is worse than no loop. 30 min is generous for 5 gates + waits.
-  # The CCC wait uses the short budget (6 attempts ≈ 5 min) precisely so that
-  # adding a second xApp does not make the deadline reachable: one full `wait`
-  # at 30s→2m backoff is already ~20 min, so two of them cannot both fit.
-  activeDeadlineSeconds: 1800
+  # A stuck loop is worse than no loop, but the waits below are now genuinely
+  # bounded (see the retryStrategy in `wait`/`wait-short`), so the ceiling only
+  # has to cover the sum of those budgets:
+  #   settle-ric 8m + settle-gnb 8m + settle-influx 4m + settle-xapp 4m
+  #   + settle-ccc 4m + assert-healthy ~11m  ≈ 42 min.
+  # 60 min leaves room for the gate steps themselves (the InfluxDB probe alone
+  # samples for 20 s, and --auto re-runs it).
+  activeDeadlineSeconds: 3600
   # Keep the Workflow OBJECT for days so per-gate verdicts and remediation
   # details remain available for review. They survive here as
   # node output parameters — the POD logs do not, because podGC below deletes the
@@ -126,12 +129,20 @@ spec:
     # reconcile — check, fix if needed, wait for it to come back, then assert.
     #
     # The order matters and is the whole point of this repository:
-    #   RIC internals  → (fix) → gNB → (fix) → xApp (KPM) → (fix) → CCC → assert
+    #   RIC internals → (fix) → gNB → (fix) → transport → InfluxDB → (fix)
+    #   → xApp (KPM) → (fix) → CCC → assert
     #
     # The RIC comes first because a broken RIC is what makes the gNB's E2 look
     # fine while the node is invisible to the xApp. The gNB is checked after,
     # and verify-gnb.sh itself escalates to the RIC when the RIC is the broken
     # party, so we never bounce the gNB for a RIC fault.
+    #
+    # InfluxDB comes BEFORE the xApp on purpose. It is the KPM xApp's write
+    # target, and a wedged storage engine makes every write fail while the
+    # whole indication path stays green. Before this layer existed, the xApp
+    # gate reported `gate:xapp-health`, remediation restarted the xApp three
+    # times, spent its budget, and left the loop red until a human reset it —
+    # for a fault the xApp never owned (live, 2026-10-24).
     #
     # CCC comes last because it is downstream of the KPM xApp: it asks the KPM
     # gate itself and answers `skipped` while that is unhealthy, so the first
@@ -225,7 +236,34 @@ spec:
             template: remediate
             when: "'{{steps.check-mininet.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-mininet.outputs.parameters.verdict}}' != 'skipped'"
 
-        # --- 4. xApp (only meaningful once the RIC corroborates the gNB) ----
+        # --- 4. InfluxDB — the KPM xApp's write target ----------------------
+        #
+        # Not a dashboard concern: the xApp gate's "metric writes" claim is
+        # unsatisfiable when this layer is wedged, and no amount of restarting
+        # the xApp can change that. The gate re-derives the verdict from the
+        # storage engine's own timeout counter.
+        - - name: check-influx
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-influx.sh}
+
+        - - name: fix-influx
+            template: remediate
+            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
+
+        - - name: settle-influx
+            # wait-short: restarting the StatefulSet takes seconds-to-a-minute
+            # (WAL replay), not a rollout of the whole RIC.
+            template: wait-short
+            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-influx.sh}
+
+        # --- 5. xApp (only meaningful once the RIC corroborates the gNB) ----
         - - name: check-xapp
             template: gate
             arguments:
@@ -245,7 +283,7 @@ spec:
               parameters:
                 - {name: script, value: verify-xapp.sh}
 
-        # --- 5. CCC slicing xApp (opt-in: see the cccGate parameter) --------
+        # --- 6. CCC slicing xApp (opt-in: see the cccGate parameter) --------
         #
         # A second xApp, and a different question: verify-xapp.sh asks whether
         # KPM indications are being received and written; verify-ccc-xapp.sh
@@ -282,7 +320,7 @@ spec:
               parameters:
                 - {name: script, value: verify-ccc-xapp.sh}
 
-        # --- 6. the single decider -----------------------------------------
+        # --- 7. the single decider -----------------------------------------
         - - name: assert-healthy
             template: assert-healthy
 
@@ -334,18 +372,29 @@ spec:
     # retryPolicy: Always is required: the default only retries infrastructure
     # failures, not a non-zero exit from the script.
     #
-    # 12 attempts with backoff 30s..2m is roughly 12-15 minutes.
+    # Budget: up to 12 attempts, 30s/1m/2m/2m... backoff, with a TOTAL ceiling of
+    # 8 minutes (maxDuration below). The old 2-minute ceiling was a bug, not a
+    # choice — see the note on retryStrategy.
     # -----------------------------------------------------------------------
     - name: wait
       inputs:
         parameters:
           - name: script
+      # backoff.maxDuration is a TOTAL deadline for the whole retry node, NOT a
+      # per-retry cap — see the CRD description: "the maximum amount of time
+      # allowed for a workflow in the backoff strategy". At the old
+      # `maxDuration: 2m` this template gave up after TWO attempts and logged
+      # `Max duration limit exceeded`, so `settle-*` never actually waited out
+      # a remediation. `cap` is the per-retry ceiling; `maxDuration` is the
+      # total budget and is set to something a real restart can use.
       retryStrategy:
         limit: "12"
         retryPolicy: Always
         backoff:
           duration: "30s"
-          maxDuration: "2m"
+          factor: "2"
+          cap: "2m"
+          maxDuration: "8m"
       # continueOn is deliberately NOT declared here: it is a WorkflowStep
       # field, not a Template field. Declaring it on the template makes the
       # whole WorkflowTemplate fail server-side validation with
@@ -368,12 +417,12 @@ spec:
     # -----------------------------------------------------------------------
     # wait-short — same contract as `wait`, smaller budget.
     #
-    # The full `wait` (12 attempts, 30s..2m) is roughly 20 minutes when every
-    # attempt fails, which is most of activeDeadlineSeconds on its own. That is
-    # right for a layer that needs a rollout, and wrong for the xApps, which
-    # re-send on their own timer within seconds of a restart. Six attempts at
-    # 30s..1m is about 5 minutes — enough to ride out a restart, small enough
-    # that a permanently broken CCC cannot consume the whole loop.
+    # `wait` is capped at 8 minutes total; that is right for a layer that needs
+    # a rollout, and wrong for the xApps, which re-send on their own timer within
+    # seconds of a restart and for InfluxDB, whose restart is a WAL replay rather
+    # than a rollout. Six attempts at 30s/1m with a 4-minute total ceiling is
+    # enough to ride out a restart, small enough that a permanently broken CCC
+    # cannot consume the whole loop.
     # -----------------------------------------------------------------------
     - name: wait-short
       inputs:
@@ -384,7 +433,9 @@ spec:
         retryPolicy: Always
         backoff:
           duration: "30s"
-          maxDuration: "1m"
+          factor: "2"
+          cap: "1m"
+          maxDuration: "4m"
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]
@@ -461,11 +512,17 @@ spec:
             attempt=0
             delay=30
             remediated=0
+            # The wait templates are bounded, so the final loop does not need
+            # a 20-minute budget of its own. One remediation + 8 checks is
+            # enough for a DB restart (~1 min) and a rollout.
+            max_attempts=8
             : >/tmp/remediation-detail
+            # InfluxDB BEFORE the xApp: it is the xApp's write target, and the
+            # first non-healthy line must name the layer that owns the fault.
             if [ "{{workflow.parameters.gnbGate}}" = "true" ]; then
-              scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-xapp.sh"
+              scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
             else
-              scripts="verify-core.sh verify-ric.sh verify-xapp.sh"
+              scripts="verify-core.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
             fi
             # CCC after the KPM xApp: it defers to that gate, so the first
             # non-healthy line in the summary names the layer to fix.
@@ -477,7 +534,7 @@ spec:
               attempt=$((attempt + 1))
               rc=0
               : >/out/summary
-              echo "final verification attempt ${attempt}/12" | tee -a /out/summary
+              echo "final verification attempt ${attempt}/${max_attempts}" | tee -a /out/summary
               if [ -s /tmp/remediation-detail ]; then
                 echo "ordered remediation from the first failed final check:" | tee -a /out/summary
                 cat /tmp/remediation-detail | tee -a /out/summary
@@ -509,7 +566,7 @@ spec:
                   bash /scripts/remediate.sh --auto >/tmp/remediation-detail 2>&1 || true
                 remediated=1
               fi
-              if [ "$attempt" -ge 12 ]; then
+              if [ "$attempt" -ge "$max_attempts" ]; then
                 echo "STILL UNHEALTHY after remediation — this needs a human." | tee -a /out/summary
                 echo "The first non-healthy gate above names the layer; see state-ownership.md for the restart rule." | tee -a /out/summary
                 exit 1

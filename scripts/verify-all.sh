@@ -21,6 +21,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-ric.sh"
 # shellcheck source=verify-mininet.sh
 . "${SCRIPT_DIR}/verify-mininet.sh"
+# shellcheck source=verify-influx.sh
+. "${SCRIPT_DIR}/verify-influx.sh"
 # shellcheck source=verify-xapp.sh
 . "${SCRIPT_DIR}/verify-xapp.sh"
 # shellcheck source=verify-ccc-xapp.sh
@@ -40,13 +42,16 @@ record() {
 }
 
 echo "=== ka6g-testbed gate summary ===" >&2
-echo "namespaces: ran=$NS_RAN core=$NS_CORE tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP" >&2
+echo "namespaces: ran=$NS_RAN core=$NS_CORE tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP influx=$NS_DB" >&2
 echo >&2
 
 record "core"        "$(core_gate)"
 record "gnb"         "$(gnb_gate)"
 record "ric"         "$(ric_gate)"
 record "mininet"     "$(mininet_gate)"
+# Before xapp on purpose: it is the xApp's write target, so the first
+# non-healthy line should name that layer rather than the xApp.
+record "influx"      "$(influx_gate)"
 record "xapp"        "$(xapp_gate)"
 # After xapp on purpose: CCC defers to the KPM gate, so the KPM line above is
 # the one to act on when both are unhappy.

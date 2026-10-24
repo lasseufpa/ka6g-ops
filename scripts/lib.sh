@@ -155,6 +155,45 @@ XAPP_SUB_FAILURE_THRESHOLD="${XAPP_SUB_FAILURE_THRESHOLD:-3}"
 # subscription failures are still judged on their own 5m window.
 XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-10m}"
 
+# ---------------------------------------------------------------------------
+# InfluxDB — the KPM xApp's write target, and therefore a REAL dependency of
+# the xApp gate.
+#
+# Why it is its own layer: when InfluxDB's storage engine stalls, the xApp is
+# perfectly healthy (it still receives and decodes KPM indications) but every
+# write returns HTTP 500 `unexpected error writing points to database:
+# timeout`. verify-xapp.sh used to call that `gate:xapp-health`, so the
+# remediator restarted the xApp three times, burned its budget, and left the
+# loop red forever — while the xApp was never the broken component.
+#
+# The probe is READ-ONLY: it samples InfluxDB's own Prometheus counters on
+# /metrics twice and looks at the DELTA. It never writes a probe point, so the
+# gate stays inside the "gates do not write" rule.
+NS_DB="${NS_DB:-database}"                          # InfluxDB namespace
+INFLUXDB_STS="${INFLUXDB_STS:-influxdb2}"           # StatefulSet in $NS_DB
+INFLUXDB_SVC="${INFLUXDB_SVC:-influxdb2}"           # Service in $NS_DB
+INFLUXDB_PORT="${INFLUXDB_PORT:-8086}"
+INFLUXDB_URL="${INFLUXDB_URL:-http://${INFLUXDB_SVC}.${NS_DB}.svc.cluster.local:${INFLUXDB_PORT}}"
+# The storage engine gives each write 10 s by default
+# (--storage-write-timeout). A write slower than that is already at the edge.
+INFLUX_SLOW_WRITE_SECONDS="${INFLUX_SLOW_WRITE_SECONDS:-10}"
+# Two /metrics samples this far apart; the gate compares the counters.
+INFLUX_PROBE_SECONDS="${INFLUX_PROBE_SECONDS:-20}"
+# How many failed/slow writes inside one probe window make it a gate failure.
+# The KPM xApp writes once per E2 node per indication interval (~10 s), so a
+# healthy testbed produces 0-1 in 20 s and a wedged engine produces 2-6.
+INFLUX_WRITE_FAIL_THRESHOLD="${INFLUX_WRITE_FAIL_THRESHOLD:-2}"
+# Client-side write errors in the xApp log that mean "InfluxDB is the fault",
+# not "the xApp is the fault". Deliberately narrow: only the write path.
+#
+# A SHORTER window than XAPP_HEALTH_WINDOW on purpose. Once the DB recovers,
+# the old errors sit in the 10m log window and would keep classifying a healthy
+# xApp as `gate:xapp-influx` for another 10 minutes; 3m is long enough to
+# corroborate a real stall (the xApp writes every ~10 s) and short enough to
+# stop blaming the dependency as soon as it works again.
+XAPP_INFLUX_ERROR_WINDOW="${XAPP_INFLUX_ERROR_WINDOW:-3m}"
+XAPP_INFLUX_ERROR_THRESHOLD="${XAPP_INFLUX_ERROR_THRESHOLD:-2}"
+
 # SDL key namespaces — VERIFIED on the live testbed (see README):
 #   {e2Manager},RAN:<inventoryName>   one key per E2 node the RIC has registered
 #   {submgr_e2SubsDb},<id>            one key per E2 subscription
@@ -185,6 +224,17 @@ V_HEALTHY="healthy"
 V_GATE_DEPS="gate:deps"
 # shellcheck disable=SC2034
 V_UNKNOWN="unknown"
+# InfluxDB layer (the KPM xApp's write target). Kept as tokens because
+# remediate.sh dispatches on them.
+# shellcheck disable=SC2034
+V_GATE_INFLUX_DEPS="gate:influx-deps"
+# shellcheck disable=SC2034
+V_GATE_INFLUX_WRITE="gate:influx-write"
+# The xApp is receiving/decoding, but its writes to InfluxDB fail. This is a
+# DEPENDENCY verdict: the xApp must not be restarted for it while the DB gate
+# is the one failing.
+# shellcheck disable=SC2034
+V_GATE_XAPP_INFLUX="gate:xapp-influx"
 
 # Not a failure and not a pass: the check was not applicable. The Argo
 # assert-healthy step treats it as non-failing but prints it, so "we did not
@@ -392,6 +442,81 @@ http_local_get() {
     fi
     log_err "http_local_get: no answer from localhost:${port}${path} inside $ns/$pod"
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# InfluxDB write-path probes — READ-ONLY.
+#
+# InfluxDB exposes Prometheus counters on /metrics. Two label sets matter for
+# the KPM write path:
+#
+#   http_api_request_duration_seconds_bucket{...,path="/api/v2/write",
+#       response_code="500",le="+Inf"}          <- writes the server ABORTED
+#   http_api_request_duration_seconds_bucket{...,path="/api/v2/write",
+#       le="+Inf"} - ...{...,le="10"}           <- writes slower than 10 s
+#
+# The counters are cumulative, so a single reading is meaningless; the gate
+# samples twice and judges the DELTA. Nothing is written by the gate.
+# ---------------------------------------------------------------------------
+influx_metrics() {
+    http_get "${INFLUXDB_URL}/metrics" "$NS_DB" "$INFLUXDB_STS"
+}
+
+# _influx_bucket_sum <metrics-text> <le-value> [<response_code>]
+_influx_bucket_sum() {
+    awk -v want="$2" -v code="$3" '
+        index($0, "http_api_request_duration_seconds_bucket{") == 1 &&
+        index($0, "path=\"/api/v2/write\"") {
+            if (code != "" && index($0, "response_code=\"" code "\"") == 0) next
+            if (match($0, /le="[^"]*"/)) {
+                le = substr($0, RSTART + 4, RLENGTH - 5)
+                if (le == want) sum += $NF
+            }
+        }
+        END { printf "%d", sum + 0 }
+    ' <<< "$1"
+}
+
+# influx_write_failures <metrics-text> — cumulative aborted write requests
+# (HTTP 500 on /api/v2/write, any client).
+influx_write_failures() {
+    _influx_bucket_sum "$1" '+Inf' 500
+}
+
+# influx_storage_counter <metrics-text> <metric-name> — sum a cumulative
+# counter across its label sets.
+influx_storage_counter() {
+    awk -v name="$2" '
+        index($0, name "{") == 1 { sum += $NF }
+        END { printf "%d", sum + 0 }
+    ' <<< "$1"
+}
+
+# influx_writer_timeouts <metrics-text> — the storage engine's own count of
+# writes it abandoned after --storage-write-timeout.
+#
+# THIS is the authoritative wedge signal. It increments even when the client
+# gave up first (the xApp's 10 s timeout is shorter than the 20 s the server
+# takes to return its 500), which is why the HTTP 500 counter alone missed the
+# failure while the xApp was failing on every single write. Measured on the
+# wedged instance (2026-10-24): +8 in 25 s, i.e. one per xApp write.
+influx_writer_timeouts() {
+    influx_storage_counter "$1" storage_writer_timeouts
+}
+
+# influx_slow_writes <metrics-text> — cumulative write requests that took >10 s.
+influx_slow_writes() {
+    local inf ten
+    inf=$(_influx_bucket_sum "$1" '+Inf' '')
+    ten=$(_influx_bucket_sum "$1" '10' '')
+    printf '%d' $(( inf - ten ))
+}
+
+# influx_sts_ready — is the InfluxDB StatefulSet ready with a pod?
+influx_sts_ready() {
+    local ns="$1" name="$2" ready
+    ready=$(kubectl -n "$ns" get sts "$name" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+    [ -n "$ready" ] && [ "${ready:-0}" -gt 0 ]
 }
 
 # ---------------------------------------------------------------------------

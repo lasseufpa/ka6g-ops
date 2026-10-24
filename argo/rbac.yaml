@@ -258,6 +258,55 @@ subjects:
     name: ka6g-ops
     namespace: argo
 ---
+# --- database: InfluxDB (the KPM xApp's write target) ----------------------
+#
+# InfluxDB is part of the data path the xApp gate asserts: when its storage
+# engine wedges, every KPM write fails while the entire RAN/RIC chain still
+# reports healthy. The gate therefore has to exist, and the remediator has to
+# be able to restart the StatefulSet that owns the wedged shard.
+#
+# Read-only probe: verify-influx.sh GETs /metrics through the Service. The
+# `kubectl exec` permission exists only for the host-side fallback in
+# http_get() (a laptop cannot resolve the ClusterIP DNS name); in-cluster the
+# direct request is used.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: database
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # `kubectl rollout restart statefulset/influxdb2` patches the pod template.
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: database
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
 # A STABLE, retrievable token for logging into the web UI.
 #
 # The UI runs with `authModes: [client]` (see argo/values.yaml), so it needs a

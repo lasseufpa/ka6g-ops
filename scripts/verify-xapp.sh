@@ -5,7 +5,13 @@
 # subscribed looks identical at every other layer: all pods Ready, no metrics
 # in InfluxDB. This gate is the only place that shows it.
 #
-# Verdict: healthy | gate:deps | gate:xapp-sub | gate:xapp-health | unknown
+# Verdict: healthy | gate:deps | gate:xapp-sub | gate:xapp-health
+#          gate:xapp-influx | unknown
+#
+# gate:xapp-influx is deliberately NOT "the xApp is broken": the indication
+# path progressed (received -> decoded -> records -> values) but the points did
+# not land in InfluxDB. The write target owns that state, so remediate.sh
+# restarts the DB for it and leaves the xApp's restart budget alone.
 #
 # Standalone:  ./verify-xapp.sh
 # Composable:  . ./verify-xapp.sh && xapp_gate
@@ -127,8 +133,38 @@ xapp_gate() {
     fi
     health_records=$(printf '%s\n' "$health_output" | xapp_health_records)
 
+    # Client-side evidence that the WRITE TARGET is the broken party, not the
+    # xApp. A storage-engine stall surfaces here as a requests/urllib3 timeout
+    # (it is not an InfluxDBError, so write_to_influxdb lets it escape and the
+    # handler counts it as processing_errors). Keep this narrow: only the write
+    # path, never a decode/ASN.1 error — those really are the xApp's fault.
+    #
+    # Read over the SHORT window (3m), not the 10m health window: the errors
+    # stop as soon as the DB recovers, and a stale 10m window would keep
+    # returning `gate:xapp-influx` for a system that is already healthy.
+    local influx_output influx_errors
+    if ! influx_output=$(kubectl -n "$NS_RICXAPP" logs "$pod" --since="$XAPP_INFLUX_ERROR_WINDOW" 2>/dev/null); then
+        log_warn "cannot read the xApp log over ${XAPP_INFLUX_ERROR_WINDOW} — cannot attribute a write failure"
+        influx_output=""
+    fi
+    influx_errors=$(printf '%s\n' "$influx_output" \
+        | grep -cE 'Unexpected error parsing or writing KPM metrics.*(Read timed out|timed out|HTTPConnectionPool|Connection refused|Connection reset|Max retries exceeded|database: timeout)' \
+        || true)
+    influx_errors=${influx_errors:-0}
+    if [ "$influx_errors" -gt 0 ]; then
+        log_warn "${influx_errors} InfluxDB write error(s) in the last ${XAPP_INFLUX_ERROR_WINDOW}"
+    fi
+
     for prefix in $GNB_E2_EXPECTED_NODE_PREFIXES; do
-        state=$(printf '%s\n' "$health_records" | awk -v prefix="$prefix" '
+        # Classify WHY the prefix is unhealthy:
+        #   influx      the indication path progressed (received -> decoded ->
+        #               records -> values) but the write did not land. That is
+        #               a dependency failure; restarting the xApp cannot fix it.
+        #   unhealthy   the indication path itself did not progress.
+        state=$(printf '%s\n' "$health_records" | awk \
+            -v prefix="$prefix" \
+            -v wfail="$influx_errors" \
+            -v wthr="$XAPP_INFLUX_ERROR_THRESHOLD" '
             index($1, prefix) == 1 {
                 found = 1
                 if ($2 == "OK" && $3 + 0 > 0 && $4 + 0 > 0 &&
@@ -137,13 +173,41 @@ xapp_gate() {
                     $11 + 0 == 0 && $12 + 0 == 0) {
                     healthy = 1
                 }
+                # The indication path itself works: indications were received,
+                # decoded, and metric records/values were extracted.
+                #
+                # `influx_failed > 0` is direct evidence (the xApp counted a
+                # failed write). `influx_ok == 0` alone can be a race with the
+                # 60 s summary flush, so it needs the log to corroborate it.
+                if ($3 + 0 > 0 && $4 + 0 > 0 && $5 + 0 > 0 && $6 + 0 > 0) {
+                    progressed = 1
+                    if ($8 + 0 > 0) {
+                        influx = 1
+                    }
+                    if ($7 + 0 == 0 && wfail + 0 >= wthr) {
+                        influx = 1
+                    }
+                    if ($11 + 0 > 0 && wfail + 0 >= wthr) {
+                        influx = 1
+                    }
+                }
             }
             END {
                 if (!found) print "missing"
                 else if (healthy) print "healthy"
+                else if (influx) print "influx"
                 else print "unhealthy"
             }
         ')
+        if [ "$state" = "influx" ]; then
+            log_err "xApp is receiving indications for '$prefix' but its InfluxDB writes are not landing (window=$XAPP_HEALTH_WINDOW)"
+            log_err "  this is a dependency verdict — InfluxDB owns the write path; do not restart the xApp"
+            if [ "$PROBE" = "1" ]; then
+                printf '%s\n' "$health_records" | awk -v prefix="$prefix" 'index($1, prefix) == 1' >&2
+            fi
+            echo "$V_GATE_XAPP_INFLUX"
+            return
+        fi
         if [ "$state" != "healthy" ]; then
             log_err "xApp has no recent successful indication/metric writes for E2 function prefix '$prefix' (state=$state, window=$XAPP_HEALTH_WINDOW)"
             if [ "$PROBE" = "1" ]; then
