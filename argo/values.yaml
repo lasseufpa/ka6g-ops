@@ -123,9 +123,30 @@ server:
     - client
 
   replicas: 1
+
+  # -------------------------------------------------------------------------
+  # 768Mi limit, NOT the chart's 256Mi.
+  #
+  # The server was OOMKilled at 256Mi nine times (exit 137, verified
+  # 2026-10-27): each kill drops every open watch, and that is what the browser
+  # reports as "Failed to connect to api/v1/workflow-events/argo". The trigger
+  # was the retained-Workflow set — 265 objects at the time, encoded into both
+  # GET /api/v1/workflows/argo (213 KB, 4m25s to serve in the last log before a
+  # kill) and into every event on the event stream.
+  #
+  # Retention is now 20/20 (cronworkflow-reconcile.yaml), which took the working
+  # set from 91MiB to 50MiB. This limit is the headroom on top: an open UI tab,
+  # a burst of events and a slow list must not meet in the middle of a 256Mi
+  # ceiling again. Keep the two changes together — lowering this back without
+  # lowering retention is how the OOM loop returns.
+  #
+  # 768Mi is available on every node that can run this pod (allocatable: wk00
+  # 62Gi, wk01 14Gi) and it is a LIMIT, not a reservation — only the request is
+  # what the scheduler bills against the node.
+  # -------------------------------------------------------------------------
   resources:
     requests:
       cpu: 50m
-      memory: 64Mi
+      memory: 128Mi
     limits:
-      memory: 256Mi
+      memory: 768Mi

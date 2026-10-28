@@ -38,6 +38,10 @@ spec:
   # churn (each pass is 4-5 step pods) and ~5x less history for the same
   # retention. On a cluster whose CNI already stalls pod sandboxes, that is not
   # free. Tighten it if you later need faster detection than 10 minutes.
+  #
+  # A run cannot outlive its tick: the WorkflowTemplate caps one run at 540 s
+  # (activeDeadlineSeconds), because with concurrencyPolicy: Forbid an overlong
+  # run does not just run late, it skips the next tick.
   schedules:
     - "*/10 * * * *"
   timezone: "Etc/UTC"
@@ -51,20 +55,63 @@ spec:
 
   # Retain Workflow results for review and troubleshooting.
   #
-  # At the former limits (3/3) this loop kept about SIX MINUTES of history, and
-  # the WorkflowTemplate's ttlStrategy deleted even that after an hour — so
-  # "review it for a few days" could not actually be done. The
-  # verdicts and their detail live in each Workflow object (node output
-  # parameters), so keeping the objects IS keeping the evidence.
+  # The verdicts and their detail live in each Workflow object (node output
+  # parameters) — podGC in the WorkflowTemplate deletes the pods — so keeping
+  # the objects IS keeping the evidence.
   #
-  # At 10 minutes a run that is 144 runs a day, so 500 successes covers about
-  # 3.5 days; each Workflow is tens of KB, i.e. some tens of MB of etcd in total.
-  successfulJobsHistoryLimit: 500
-  failedJobsHistoryLimit: 100
+  # 20, not 500. The old value covered ~3.5 days, and argo-server paid for it:
+  # every retained Workflow is in the response to GET /api/v1/workflows/argo
+  # AND in every event on the UI's /api/v1/workflow-events stream. With a few
+  # hundred retained, that list was 213 KB and took minutes to serve, and the
+  # server was repeatedly OOMKilled at its 256Mi limit. Each kill drops the UI's
+  # event stream, which is what surfaces as "Failed to connect to
+  # api/v1/workflow-events/argo" in the browser.
+  #
+  # At the 10-minute cadence, 20 is 20 x 10 min ≈ 3h20m of SUCCESSFUL history.
+  # That is the deliberate trade: a run that succeeded is uninteresting once the
+  # next one has succeeded, and a broken loop announces itself as FAILURES —
+  # which are counted separately, by failedJobsHistoryLimit below. So a failure
+  # is still kept long enough to be looked at, even after several clean runs
+  # have pushed it off the successful list.
+  #
+  # What this gives up: "review yesterday's verdicts" for runs that SUCCEEDED.
+  # If that is ever needed again, raise this and the server's memory limit in
+  # values.yaml together — raising this alone is how the OOM loop comes back.
+  #
+  # Do not lower the cadence and this number at the same time on this cluster:
+  # retention in wall-clock time is the product of the two.
+  successfulJobsHistoryLimit: 20
+
+  # 20 here too. Failures are rare (7 of 71 retained at the time of writing), so
+  # this rarely binds — which is exactly why lowering it is safe. It is also the
+  # worst case for argo-server memory: a flapping loop can hold this many
+  # objects precisely while the UI is being used to diagnose it. Kept equal to
+  # the successful limit so neither count can silently dominate the retained set
+  # (at 100, failures alone would have allowed five times the object count this
+  # limit is trying to cap).
+  failedJobsHistoryLimit: 20
 
   workflowSpec:
     workflowTemplateRef:
       name: ka6g-ops
+
+    # Hard ceiling on one run, duplicated from workflowtemplate-ops.yaml.
+    #
+    # Not because the template is unreliable — the controller hydrates it either
+    # way — but because THIS copy is the one that lands in the Workflow object,
+    # so the ceiling can be checked instead of trusted:
+    #   kubectl -n argo get wf -o custom-columns=\
+    #     'NAME:.metadata.name,DEADLINE:.spec.activeDeadlineSeconds'
+    # A Workflow with workflowTemplateRef keeps only what the cron supplied in
+    # its own spec; everything else is resolved in the controller's memory.
+    #
+    # 540 s = 9 min, one minute short of the tick. With
+    # concurrencyPolicy: Forbid an overlong run does not just run late, it makes
+    # the next tick be skipped — which is how the loop came to emit one sample
+    # per hour while it was failing. See the note in workflowtemplate-ops.yaml
+    # for what the retry budgets (which sum to ~42 min) cost against this.
+    # Keep the two values identical.
+    activeDeadlineSeconds: 540
 
     # Duplicated from workflowtemplate-ops.yaml ON PURPOSE.
     #

@@ -39,14 +39,40 @@ spec:
   nodeSelector:
     kubernetes.io/hostname: ka6g-dev-wk01
 
-  # A stuck loop is worse than no loop, but the waits below are now genuinely
-  # bounded (see the retryStrategy in `wait`/`wait-short`), so the ceiling only
-  # has to cover the sum of those budgets:
+  # Hard ceiling on ONE run: 9 minutes, not 60.
+  #
+  # The loop is a */10 cron with concurrencyPolicy: Forbid, so a run that
+  # outlives its tick does not merely run late — it makes the NEXT tick be
+  # skipped, halving (or worse) the detection rate. The old value, 3600, is
+  # exactly what produced the 50-60 min spacing between failed runs observed on
+  # 2026-10-28: every failure spent the whole hour retrying, so the loop emitted
+  # about one sample per hour instead of six.
+  #
+  # 540 s = 9 min leaves a minute for the controller to observe completion,
+  # collect the step pods (podGC) and write the status before the next tick.
+  #
+  # WHAT THIS COSTS — read this before raising it again. The waits below are
+  # bounded by retryStrategy budgets that SUM to roughly 42 min:
   #   settle-ric 8m + settle-gnb 8m + settle-influx 4m + settle-xapp 4m
-  #   + settle-ccc 4m + assert-healthy ~11m  ≈ 42 min.
-  # 60 min leaves room for the gate steps themselves (the InfluxDB probe alone
-  # samples for 20 s, and --auto re-runs it).
-  activeDeadlineSeconds: 3600
+  #   + settle-ccc 4m + assert-healthy ~11m.
+  # A 9-minute ceiling therefore cuts a run off mid-gate rather than letting it
+  # finish its retries: it ends as Failed with "activeDeadlineSeconds" in the
+  # message, and the steps after the slow one never run. That is the deliberate
+  # trade — one failed sample every 10 minutes is easier to read than one
+  # hour-long run every hour whose retries eventually succeed. If a gate needs
+  # longer than this on a HEALTHY testbed, reduce the per-node budgets (their
+  # sum is the real budget) rather than raising this ceiling.
+  #
+  # This copy covers MANUALLY submitted Workflows (README step 3). Cron-created
+  # ones take the same value from cronworkflow-reconcile.yaml, and that
+  # duplication is deliberate. A Workflow that carries workflowTemplateRef does
+  # NOT get the template's spec merged into its own object: `kubectl get wf -o
+  # yaml` on a cron-created run shows only arguments, nodeSelector and
+  # workflowTemplateRef, because the controller hydrates the template in memory.
+  # So a ceiling set ONLY here cannot be checked by inspection — and a limit
+  # nobody can see is one nobody notices is missing. The cron copy is the one
+  # that shows up in every Workflow object. Keep the two identical.
+  activeDeadlineSeconds: 540
   # Keep the Workflow OBJECT for days so per-gate verdicts and remediation
   # details remain available for review. They survive here as
   # node output parameters — the POD logs do not, because podGC below deletes the
