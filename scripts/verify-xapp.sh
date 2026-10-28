@@ -98,6 +98,21 @@ xapp_gate() {
         echo "$V_UNKNOWN"
         return
     fi
+
+    # A zombie xApp (container Running, process dead since framework init)
+    # produces no subscription failures and no XAPP_HEALTH lines, so without
+    # this it would surface much later as a generic health failure. Name the
+    # cause and hand the workflow something it can act on.
+    local init_failure
+    if init_failure=$(xapp_init_failure "$NS_RICXAPP" "$pod") && [ -n "$init_failure" ]; then
+        log_err "the xApp process died during framework init — the container only looks"
+        log_err "  alive because the RMR thread keeps logging:"
+        printf '%s\n' "$init_failure" | sed 's/^/    /' >&2
+        log_err "  restart the xApp to get a fresh process; if it recurs the host is out of"
+        log_err "  fs.inotify.max_user_instances (check the node carrying the RIC)"
+        echo "gate:xapp-health"
+        return
+    fi
     if ! output=$(kubectl -n "$NS_RICXAPP" logs "$pod" --since="$XAPP_SUB_FAILURE_WINDOW" 2>/dev/null); then
         log_err "cannot read recent xApp logs from $pod"
         echo "$V_UNKNOWN"

@@ -20,8 +20,14 @@
 #          gate:ccc-deps       the CCC pod is not Running
 #          gate:ccc-discovery  the gNB does not advertise E2SM-CCC for the target
 #          gate:ccc-control    sends failing, or enabled but no control activity
-#          gate:ccc-ack        accepted locally, but no RICcontrolAcknowledge
+#          gate:ccc-ack        accepted locally, and neither this xApp nor the
+#                              gNB log shows an acknowledgement
 #          gate:ccc-failure    RICcontrolFailure, or an ACK with rejected policies
+#
+# NOTE: an ACK that the platform routed to a DIFFERENT xApp is NOT a failure.
+# rtmgr adds a 12041 route for every xApp (see lib.sh gnb_control_ack_window),
+# so the gate falls back to the gNB's own 'Sending E2 RIC Control Acknowledge'
+# log line before reporting gate:ccc-ack.
 #
 # Standalone:  ./verify-ccc-xapp.sh
 # Composable:  . ./verify-ccc-xapp.sh && ccc_gate
@@ -52,6 +58,11 @@ CCC_STARTUP_WINDOW="${CCC_STARTUP_WINDOW:-6h}"
 CCC_REQUIRE_KPM="${CCC_REQUIRE_KPM:-1}"
 # A single failed send is tolerated while the loop retries; a repeated one is not.
 CCC_SEND_FAIL_THRESHOLD="${CCC_SEND_FAIL_THRESHOLD:-3}"
+# When no RICcontrolAcknowledge reaches this xApp, check whether the gNB
+# acknowledged it anyway. rtmgr gives EVERY xApp a 12041 route (see lib.sh,
+# gnb_control_ack_window), so the ACK can be delivered to another xApp on a
+# multi-xApp RIC. Same window as the send/ACK scan by default.
+CCC_GNB_ACK_WINDOW="${CCC_GNB_ACK_WINDOW:-$CCC_WINDOW}"
 
 # has <ERE> <text> — does <text> contain a line matching <ERE>?
 #
@@ -166,8 +177,24 @@ ccc_gate() {
             echo "$V_HEALTHY"
             return
         fi
-        # No activity at all. Decide whether that is a choice or a fault; the
-        # lifecycle lines are startup-only, hence the wider read.
+        # No activity at all. First exclude the case where the xApp process is
+        # not actually running: ricxappframe keeps the container alive after the
+        # Python side dies, so every signal above is absent for the same reason
+        # and the pod phase cannot tell us. Actionable, because a restart is the
+        # only way to get a fresh process (the attempt budget bounds it).
+        local init_failure
+        if init_failure=$(xapp_init_failure "$NS_RICXAPP" "$pod") && [ -n "$init_failure" ]; then
+            log_err "the CCC xApp process died during framework init — the container only"
+            log_err "  looks alive because the RMR thread keeps logging:"
+            printf '%s\n' "$init_failure" | sed 's/^/    /' >&2
+            log_err "  restarting the xApp is the only way to get a fresh process; if this"
+            log_err "  recurs the host is out of fs.inotify.max_user_instances"
+            echo "gate:ccc-control"
+            return
+        fi
+
+        # Decide whether the silence is a choice or a fault; the lifecycle lines
+        # are startup-only, hence the wider read.
         local startup
         startup=$(kubectl -n "$NS_RICXAPP" logs "$pod" --since="$CCC_STARTUP_WINDOW" 2>/dev/null)
         if has 'SlicingDecisionEngine DISABLED' "$startup"; then
@@ -214,6 +241,33 @@ ccc_gate() {
     fi
 
     if ! has "CCC Control ACK( received)? from (b')?${target}" "$out"; then
+        # Before blaming the control path, ask the RAN. On a RIC with more than
+        # one xApp, rtmgr's generated table gives EVERY xApp a 12041 route, so
+        # RMR may hand the ACK to another xApp (observed live: the KPM xApp's
+        # default_handler logged msg type 12041 about 6x/min while the CCC xApp
+        # saw none). The gNB's own log settles whether the control was applied.
+        local gnb_ack coverage acked
+        if gnb_ack=$(gnb_control_ack_window "$CCC_GNB_ACK_WINDOW"); then
+            read -r coverage acked <<< "$gnb_ack"
+            if [ "${acked:-0}" -gt 0 ]; then
+                log_warn "${target}: no ACK reached THIS xApp in $CCC_WINDOW, but the gNB acknowledged ${acked} control request(s) in the last ${CCC_GNB_ACK_WINDOW}"
+                log_warn "  rtmgr gives every xApp a 12041 route, so RMR can deliver the ACK to another xApp;"
+                log_warn "  the RAN accepted the control, so this is a platform routing artefact, not a CCC fault."
+                echo "$V_HEALTHY"
+                return
+            fi
+            if [ "${coverage:-partial}" != "full" ]; then
+                log_err "${target}: no RICcontrolAcknowledge reached this xApp and the gNB log tail"
+                log_err "  covers less than ${CCC_GNB_ACK_WINDOW}s, so a gNB ACK cannot be ruled in or out."
+                echo "$V_UNKNOWN"
+                return
+            fi
+        else
+            log_warn "cannot read the gNB log to corroborate the control acknowledgement"
+        fi
+
+        # No ACK here AND (the gNB did not acknowledge, or the gNB log showed
+        # none over full coverage). This is a real gap: e2term -> gNB side.
         log_err "${target}: control requests were sent but no RICcontrolAcknowledge arrived in $CCC_WINDOW"
         log_err "  the request left the xApp, so the gap is e2term/gNB side:"
         log_err "  kubectl -n $NS_RICPLT logs deploy/<e2term> --tail=50 | grep 'Successful Outcome 4'"

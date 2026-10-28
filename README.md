@@ -79,6 +79,30 @@ is no periodic send, so the gate accepts a healthy KPM→CCC data path with no
 control action as `healthy` — and when it can see neither activity nor a
 lifecycle marker, it answers `unknown` instead of guessing.
 
+### An ACK that goes to another xApp is not a CCC fault
+
+`rtmgr` adds a `RIC_CONTROL_ACK`/`RIC_CONTROL_FAILURE` route (12041/12042) for
+**every** non-platform xApp, unconditionally — see `generateXappRoutes()` in
+`o-ran-sc/ric-plt-rtmgr` (`pkg/rpe/rpe.go`). RMR delivers a 12041 message to
+**one** matching destination, so on a RIC with more than one xApp the ACK can
+land in the KPM xApp instead of the CCC xApp. That is exactly what happened on
+2026-10-27: the KPM xApp logged `default_handler called for msg type = 12041`
+about 6×/min while the CCC xApp saw none, `gate:ccc-ack` fired on roughly half
+the reconcile passes, and a later route-table regeneration silently put the CCC
+route first again.
+
+Because the fault would otherwise flap forever, the gate now uses the gNB's own
+log as an independent witness before reporting `gate:ccc-ack`: it counts
+`Sending E2 RIC Control Acknowledge` lines inside the window from a **bounded**
+tail of `/var/log/ocudu/gnb.log`, filtered by timestamp. A gNB acknowledgement
+with no ACK at the xApp is reported as `healthy` with a warning (the RAN
+accepted the control; the ACK was routed elsewhere). `gate:ccc-ack` is kept
+only for the case where **neither** side shows an acknowledgement, and
+`unknown` when the gNB log tail does not cover the whole window.
+
+Relevant knobs: `CCC_GNB_ACK_WINDOW` (defaults to `CCC_WINDOW`),
+`CCC_GNB_ACK_TAIL` (300000 lines) and `CCC_GNB_ACK_REGEX`.
+
 ## The restart rule
 
 > **The restart order is the inverse of the state-ownership order.**
@@ -153,7 +177,13 @@ gate:influx-write # the storage engine is aborting/stalling writes (timeouts)
 gate:ccc-deps       # the CCC xApp pod is not running — never auto-remediated
 gate:ccc-discovery  # the gNB does not advertise E2SM-CCC for the target node
 gate:ccc-control    # CCC cannot send, or is enabled but produced no activity
-gate:ccc-ack        # control left the xApp, the gNB never acknowledged it
+                    # (also: the container is Running while the xApp process
+                    # died at framework init — ricxappframe's RMR thread keeps
+                    # the log alive, so a restart is the only way to a fresh
+                    # process. This used to be `unknown`, which no step acts on)
+gate:ccc-ack        # control left the xApp, and NEITHER the xApp nor the gNB
+                    # log shows an acknowledgement (an ACK routed to another
+                    # xApp is graded healthy, with a warning)
 gate:ccc-failure    # RICcontrolFailure, or an ACK reporting rejected policies
 gate:deps        # a required pod is not running at all — never auto-remediated
 
@@ -832,6 +862,8 @@ human (no automated action for that gate, or the budget is spent).
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
 | `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
 | `gate:xapp-sub`, `gate:xapp-health` | restart the xApp | Leaf. |
+| `gate:ccc`, `gate:ccc-control` | restart the CCC xApp | Leaf. The only CCC verdicts the workflow lets reach `fix-ccc`/`settle-ccc`. |
+| `gate:ccc-ack`, `gate:ccc-failure`, `gate:ccc-discovery`, `gate:ccc-deps` | **never** (no fix/settle step runs) | Report-only: the request left the xApp, or the pod/function is not deployed. A restart cannot change the answer, so the settle loop would only burn 4 minutes and leave a red step. |
 | `gate:influx-write` | restart `database/influxdb2` | The storage engine owns the wedged write path; replaying the WAL clears it. |
 | `gate:xapp-influx` | restart the xApp | Only reached when the InfluxDB gate is **healthy** (it is evaluated first), i.e. a wedged client connection rather than a DB fault. |
 | `gate:influx-deps` | **never** | The DB is not deployed/ready — a deployment problem, not a hang. |

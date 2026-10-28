@@ -301,19 +301,32 @@ spec:
               parameters:
                 - {name: script, value: verify-ccc-xapp.sh}
 
+        # Only verdicts remediation can ACT on start the fix/settle pair.
+        #
+        # `remediate.sh` restarts the CCC xApp for exactly two tokens:
+        # gate:ccc and gate:ccc-control. Everything else is deliberately
+        # report-only (ack/failure mean the request left the xApp and the RAN
+        # did not honour it; discovery means the gNB does not advertise
+        # E2SM-CCC; deps means the pod is not deployed; unknown means nothing
+        # could be determined). Running a 4-minute settle loop for a verdict no
+        # restart can change produced a red step on every pass — observed
+        # repeatedly on 2026-10-27 — while assert-healthy passed moments later
+        # because the CCC ACK had simply been routed to another xApp.
+        #
+        # Kept as a chain of != rather than an `||` of the two actionable
+        # tokens: the `!=` form is the one verified against this Argo version's
+        # when-expression parser (and every verdict is single-quoted, which the
+        # colons in gate:* tokens require).
         - - name: fix-ccc
             template: remediate
-            # `skipped` is not acted on: it means KPM is unhealthy (or CCC is
-            # deliberately disabled), and remediation already ran for the gate
-            # that reported it.
-            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped'"
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
 
         - - name: settle-ccc
             # wait-short, not wait: a restarted xApp re-sends within
             # test_interval_seconds (10 s), so the long backoff would only
             # spend the workflow's deadline.
             template: wait-short
-            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped'"
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
             continueOn:
               failed: true
             arguments:

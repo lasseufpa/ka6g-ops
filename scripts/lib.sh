@@ -194,6 +194,11 @@ INFLUX_WRITE_FAIL_THRESHOLD="${INFLUX_WRITE_FAIL_THRESHOLD:-2}"
 XAPP_INFLUX_ERROR_WINDOW="${XAPP_INFLUX_ERROR_WINDOW:-3m}"
 XAPP_INFLUX_ERROR_THRESHOLD="${XAPP_INFLUX_ERROR_THRESHOLD:-2}"
 
+# How much of the CURRENT container log to read when looking for an init
+# failure. The traceback is the first thing written and the xApp log grows
+# without bound afterwards, so this is a bounded head read, never a tail.
+XAPP_INIT_LOG_BYTES="${XAPP_INIT_LOG_BYTES:-65536}"
+
 # SDL key namespaces — VERIFIED on the live testbed (see README):
 #   {e2Manager},RAN:<inventoryName>   one key per E2 node the RIC has registered
 #   {submgr_e2SubsDb},<id>            one key per E2 subscription
@@ -343,11 +348,31 @@ find_statefulset() {
         | tr ' ' '\n' | grep -F -- "$sub" | head -n1
 }
 
-# find_pod <ns> <substr> — first pod whose name contains <substr>
+# find_pod <ns> <substr> — a LIVE pod whose name contains <substr>
+#
+# "Live" matters: a pod that is Terminating keeps phase=Running and keeps
+# matching the name, and `kubectl logs` on it returns the OLD container's log.
+# Observed 2026-10-28 — right after an xApp restart the gate read the
+# terminating replica and kept reporting the previous process's death, i.e. it
+# blamed a fresh pod for the faults of its predecessor. So: prefer
+# phase=Running with no deletionTimestamp; fall back to the first name match
+# (Pending/CrashLoopBackOff pods still need to be reported, not hidden).
 find_pod() {
-    local ns="$1" sub="$2"
-    kubectl -n "$ns" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
-        | tr ' ' '\n' | grep -F -- "$sub" | head -n1
+    local ns="$1" sub="$2" pod
+    pod=$(kubectl -n "$ns" get pods \
+            -o jsonpath='{range .items[*]}{.status.phase}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+        | grep -F -- "$sub" \
+        | awk -F'\t' '
+            $3 == "" { next }
+            $1 == "Running" && $2 == "" { print $3; exit }
+            { if (first == "") first = $3 }
+            END { if (first != "") print first }' \
+        | head -n1)
+    if [ -z "$pod" ]; then
+        pod=$(kubectl -n "$ns" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
+            | tr ' ' '\n' | grep -F -- "$sub" | head -n1)
+    fi
+    printf '%s' "$pod"
 }
 
 # pod_is_running <ns> <substr> — true when at least one matching pod is Running
@@ -356,6 +381,33 @@ pod_is_running() {
     phase=$(kubectl -n "$ns" get pods -o jsonpath="{range .items[*]}{.metadata.name}{'='}{.status.phase}{'\n'}{end}" 2>/dev/null \
         | grep -F -- "$sub" | grep -c '=Running')
     [ "${phase:-0}" -gt 0 ]
+}
+
+# xapp_init_failure <ns> <pod> — did the xApp's own process die during
+# framework init, leaving a container that only LOOKS alive?
+#
+# ricxappframe allocates an inotify instance (inotify_simple) inside
+# RMRXapp.__init__. When that call fails, the Python process raises and stops
+# running the xApp's logic, but the RMR library's own threads keep writing
+# `N/RMR [INFO] sends: ...` every 30 s. The container therefore stays Running
+# and `pod_is_running` is TRUE for what is really a zombie: no subscriptions,
+# no indications, no control traffic, and no XAPP_HEALTH lines to judge.
+#
+# Observed 2026-10-28 on both xApps (`OSError: [Errno 24] No file descriptors
+# available` at inotify_init1) after the host exhausted
+# fs.inotify.max_user_instances. Nothing in the pod phase could see it, so the
+# gates reported the absence of lifecycle markers as `unknown` — a verdict the
+# workflow cannot act on — and the loop stayed red until a human noticed.
+#
+# The traceback is the FIRST thing in the container log, hence a bounded head
+# read (--limit-bytes). Deliberately narrow to resource-exhaustion signatures:
+# a generic "Traceback" in a startup banner is not proof of a dead process.
+# Prints the matching line(s) and returns 0 when found, 1 otherwise.
+xapp_init_failure() {
+    local ns="$1" pod="$2" out
+    out=$(kubectl -n "$ns" logs "$pod" --limit-bytes="$XAPP_INIT_LOG_BYTES" 2>/dev/null) || return 1
+    [ -n "$out" ] || return 1
+    grep -a -m3 -E 'inotify_init1|OSError: \[Errno 24\]|No file descriptors available' <<< "$out"
 }
 
 # deploy_ready <ns> <name> — available replicas > 0
@@ -970,6 +1022,86 @@ gnb_sctp_peer_up() { [ "$(gnb_sctp_peer_state "$1")" = "up" ]; }
 
 gnb_n2_log_ok() { [ "$(gnb_log_verdict "$GNB_N2_OK_REGEX" "$GNB_N2_FAIL_REGEX")" = "ok" ]; }
 gnb_e2_log_ok() { [ "$(gnb_log_verdict "$GNB_E2_OK_REGEX" "$GNB_E2_FAIL_REGEX")" = "ok" ]; }
+
+# ---------------------------------------------------------------------------
+# gNB-side RIC Control acknowledgement — the CCC gate's independent witness.
+#
+# WHY THIS EXISTS (2026-10-27): rtmgr's generateXappRoutes() adds a
+# RIC_CONTROL_ACK and RIC_CONTROL_FAILURE route (message type 12041/12042) for
+# EVERY non-platform xApp, unconditionally — see pkg/rpe/rpe.go in
+# o-ran-sc/ric-plt-rtmgr. RMR then selects ONE destination for a 12041 message,
+# so on a RIC with more than one xApp the control ACK is NOT guaranteed to
+# reach the xApp that sent the request.
+#
+# Measured live: the KPM xApp logged `HWXapp.default_handler called for msg
+# type = 12041` ~6x/min (i.e. it received the CCC ACKs) while the CCC xApp saw
+# none, even though the gNB logged `Sending E2 RIC Control Acknowledge` for
+# every request. The CCC gate called that `gate:ccc-ack`, the workflow spun on
+# a fault no restart could fix, and the verdict flipped back to healthy when a
+# later route regeneration happened to put the CCC route first.
+#
+# The gNB log is the only place that proves the RAN ACCEPTED the control, so
+# the gate falls back to it before blaming the control path.
+#
+#   gnb_control_ack_window <duration>       (300, 5m, 1h, ...)
+#       prints "<full|partial> <count>". Non-zero exit when unreadable.
+#       "full" means the bounded tail starts at or before the window, so a
+#       count of 0 IS evidence. "partial" means the tail is shorter than the
+#       window, so 0 proves nothing (do not report a failure on it).
+# ---------------------------------------------------------------------------
+CCC_GNB_ACK_TAIL="${CCC_GNB_ACK_TAIL:-300000}"
+CCC_GNB_ACK_REGEX="${CCC_GNB_ACK_REGEX:-Sending E2 RIC Control Acknowledge}"
+
+# duration_seconds <N|Ns|Nm|Nh> — the gates take Argo-style durations (5m,
+# 1h) but shell arithmetic needs seconds. A failed parse here silently turns
+# the window into a huge one (the whole bounded tail), which would make the
+# gate claim the gNB acknowledged something hours ago.
+duration_seconds() {
+    local d="$1" n
+    case "$d" in
+        *s) n="${d%s}" ;;
+        *m) n="${d%m}" ;;
+        *h) n="${d%h}" ;;
+        *)  n="$d" ;;
+    esac
+    # Validate the numeric part BEFORE printf: `printf '%d' bogu` prints 0 and
+    # exits 0, which would silently turn a typo into a zero-length window.
+    case "$n" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    case "$d" in
+        *s) printf '%d' "$n" ;;
+        *m) printf '%d' $(( n * 60 )) ;;
+        *h) printf '%d' $(( n * 3600 )) ;;
+        *)  printf '%d' "$n" ;;
+    esac
+}
+
+gnb_control_ack_window() {
+    local window pod cutoff
+    window=$(duration_seconds "${1:-300}") || return 1
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 1
+    cutoff=$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%S)T' $(( $(date +%s) - window )))
+    # bash's %(...)T, not `date -d @epoch`: the step image is Alpine/busybox,
+    # whose date does not reliably accept an @epoch argument.
+    # The script is expanded by the shell INSIDE the container; \$1 must stay
+    # literal for awk, while the three variables are expanded here.
+    kubectl -n "$NS_RAN" exec "$pod" -c "$GNB_CONTAINER_NAME" -- sh -c "
+        tail -n $CCC_GNB_ACK_TAIL $GNB_LOG_FILE 2>/dev/null |
+        awk -v c=$cutoff '
+            # The first line of a bounded tail is not always a timestamped log
+            # record (startup banners and wrapped lines exist), so take the
+            # first line that LOOKS like one. Anchored, no interval braces:
+            # busybox/mawk support of {n} is not worth relying on.
+            !first && \$1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ { first = \$1 }
+            \$1 >= c && /$CCC_GNB_ACK_REGEX/ { n++ }
+            END {
+                if (first == \"\") { print \"partial 0\"; exit }
+                printf \"%s %d\\n\", (first <= c ? \"full\" : \"partial\"), n + 0
+            }'
+    " 2>/dev/null
+}
 
 # gnb_claims_e2 — is the gNB CLAIMING E2 connectivity?
 #

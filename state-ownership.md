@@ -82,7 +82,19 @@ Checked in order; the **first failing gate** determines the action.
 CCC verdicts (`discovery`, `ack`, `failure`) mean the request left the xApp and
 the *gNB* did not honour it — restarting CCC cannot change that answer, so they
 are reported, not acted on. Because the CCC gate defers to KPM, a CCC verdict is
-never the first failing gate in a run.
+never the first failing gate in a run. The workflow encodes this: only
+`gate:ccc` and `gate:ccc-control` are allowed to start `fix-ccc`/`settle-ccc`.
+
+### `gate:ccc-ack` needs two witnesses
+
+The ACK is not owned by CCC alone. `rtmgr`'s `generateXappRoutes()` adds a
+12041/12042 route for **every** non-platform xApp, so RMR may deliver the
+`RICcontrolAcknowledge` to a different xApp (observed: the KPM xApp handled
+msg type 12041 while CCC saw nothing). A missing ACK at CCC is therefore only
+a fault if the **gNB** also did not acknowledge: the gate falls back to the
+gNB's `Sending E2 RIC Control Acknowledge` log line over a bounded, timestamped
+tail. This keeps a platform routing artefact from being reported as a CCC
+fault — and from being restarted, which could never fix it.
 
 ### The metric path is a second chain
 
