@@ -131,12 +131,32 @@ ccc_gate() {
     # so THAT line proves nothing. The warning below is the honest signal, and
     # the control loop re-queries every poll_interval_seconds (~5 s), so it is
     # present in any window when the function is really missing.
-    if has 'no matching RAN function found for' "$out"; then
-        log_err "the gNB does not advertise the E2SM-CCC RAN function for the target E2 node"
-        log_err "  check that config-file.json inventoryName matches a CONNECTED DU in the SDL,"
-        log_err "  and that the OCUDU build includes E2SM-CCC (OID 1.3.6.1.4.1.53148.1.6.2.4)"
-        echo "gate:ccc-discovery"
-        return
+    #
+    # Judge only the node(s) this gate is about (CCC_TARGET_PREFIX). The xApp
+    # polls EVERY entry of controls.ccc_slicing.targets, and a second E2 node
+    # may advertise E2SM-CCC under a non-standard ran_function_oid (observed
+    # 2026-11-02: gnb_268_341_00000001 reports 1.3.6.1.4.1.53148.1.3.2.2 with a
+    # hex-encoded definition while answering CCC control on ranFuncId 4). A
+    # blanket grep turned that one foreign node into a red gate for the whole
+    # testbed even though every configured target was sending and acking.
+    local discovery_nodes target_missing off_target
+    discovery_nodes=$(printf '%s\n' "$out" \
+        | grep -oE "no matching RAN function found for '[^']+'" \
+        | sed -E "s/.*for '([^']+)'.*/\1/" | sort -u)
+    if [ -n "$discovery_nodes" ]; then
+        target_missing=$(printf '%s\n' "$discovery_nodes" | grep -E "^${CCC_TARGET_PREFIX}" || true)
+        if [ -n "$target_missing" ]; then
+            log_err "the gNB does not advertise the E2SM-CCC RAN function for the target E2 node(s):"
+            log_err "  $(printf '%s\n' "$target_missing" | tr '\n' ' ')"
+            log_err "  check that controls.ccc_slicing.targets[].inventoryName matches a CONNECTED"
+            log_err "  DU in the SDL, and that the OCUDU build includes E2SM-CCC"
+            log_err "  (OID 1.3.6.1.4.1.53148.1.6.2.4)"
+            echo "gate:ccc-discovery"
+            return
+        fi
+        off_target=$(printf '%s\n' "$discovery_nodes" | grep -vE "^${CCC_TARGET_PREFIX}" | tr '\n' ' ')
+        log "non-target E2 node(s) without a discoverable E2SM-CCC function: ${off_target}"
+        log "  the xApp uses its fallback ranFunctionId for them; only '${CCC_TARGET_PREFIX}*' is judged here"
     fi
 
     # --- 2. sends that fail locally are CCC's own fault --------------------
