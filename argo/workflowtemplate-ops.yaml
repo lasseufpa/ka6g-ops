@@ -34,7 +34,7 @@ metadata:
     app.kubernetes.io/part-of: ka6g-testbed
 spec:
   serviceAccountName: ka6g-ops
-  entrypoint: reconcile
+  entrypoint: reconcile-all
 
   nodeSelector:
     kubernetes.io/hostname: ka6g-dev-wk01
@@ -124,6 +124,19 @@ spec:
       # ---------------------------------------------------------------------
       - name: gnbGate
         value: "true"
+      # --------------------------------------------------------------------
+
+      # noriGate — controls whether the ns-3 simulator (NORI) is checked.
+      #
+      # OFF by default, and it must be: NORI is an OPTIONAL radio that only
+      # exists when `nori.enabled` is true in testbed.yaml.  A gate that runs
+      # against a component nobody deployed answers `gate:nori-missing` on
+      # every tick, which is the kind of permanent red the loop trains people
+      # to ignore.  `runner apply` renders this value from the config, so the
+      # parameter and the deployment cannot disagree after an apply.
+      # --------------------------------------------------------------------
+      - name: noriGate
+        value: "false"
       # ---------------------------------------------------------------------
       # cccGate — controls whether the CCC (E2SM-CCC) slicing steps run.
       #
@@ -148,33 +161,102 @@ spec:
       # ---------------------------------------------------------------------
       - name: cccGate
         value: "true"
+      # ---------------------------------------------------------------------
+      # stacks — the gNB/core stacks the loop iterates over.
+      #
+      # A JSON array of {id, nsCore, nsRan}. It is GENERATED: `python -m runner
+      # render` rewrites this value from testbed.yaml (runner/render/argo.py),
+      # and the `argo` step applies the rendered copy. The value below is the
+      # reference deployment, so a plain `install.sh` still behaves exactly as
+      # before.
+      #
+      # Two radios on ONE core produce two entries with the same nsCore: the
+      # core gate then runs twice against the same namespace (cheap, read-only)
+      # and each radio is still checked in its own namespace. That is deliberate
+      # - it keeps the template free of assumptions about how cores are shared.
+      # ---------------------------------------------------------------------
+      - name: stacks
+        value: '[{"id":"gnb1","nsCore":"core","nsRan":"ran"}]'
 
   templates:
 
     # -----------------------------------------------------------------------
-    # reconcile — check, fix if needed, wait for it to come back, then assert.
+    # reconcile-all — the entry point.
     #
-    # The order matters and is the whole point of this repository:
-    #   RIC internals → (fix) → gNB → (fix) → transport → InfluxDB → (fix)
-    #   → xApp (KPM) → (fix) → CCC → assert
+    # The layers are split by MULTIPLICITY, because that is what varies per site:
     #
-    # The RIC comes first because a broken RIC is what makes the gNB's E2 look
-    # fine while the node is invisible to the xApp. The gNB is checked after,
-    # and verify-gnb.sh itself escalates to the RIC when the RIC is the broken
-    # party, so we never bounce the gNB for a RIC fault.
+    #   RIC, InfluxDB, the KPM xApp and CCC are SINGLETONS -> checked once.
+    #   core, gNB and the transport path between them are PER STACK.
     #
-    # InfluxDB comes BEFORE the xApp on purpose. It is the KPM xApp's write
-    # target, and a wedged storage engine makes every write fail while the
-    # whole indication path stays green. Before this layer existed, the xApp
-    # gate reported `gate:xapp-health`, remediation restarted the xApp three
-    # times, spent its budget, and left the loop red until a human reset it —
-    # for a fault the xApp never owned (live, 2026-10-24).
+    # `stacks` is a JSON array of {id, nsCore, nsRan} rendered from testbed.yaml
+    # by `python -m runner render` (runner/render/argo.py).  The fan-out is a
+    # `steps` loop rather than a `dag`, so stacks are processed SEQUENTIALLY:
+    # two stacks never remediate the shared layers at the same time, and the
+    # per-resource restart budget is never raced.
     #
-    # CCC comes last because it is downstream of the KPM xApp: it asks the KPM
-    # gate itself and answers `skipped` while that is unhealthy, so the first
-    # failing gate still names the layer to fix.
+    # Order (inherited unchanged from the previous linear chain):
+    #   RIC -> [core -> gNB -> transport]xN -> InfluxDB -> xApp -> CCC -> assert xN
+    #
+    #   * RIC first: a broken RIC is what makes the gNB's E2 look fine while the
+    #     node is invisible to the xApp. verify-gnb.sh escalates to the RIC when
+    #     the RIC is the broken party, so a gNB is never bounced for a RIC fault.
+    #   * InfluxDB before the xApp: it is the KPM xApp's write target, and a
+    #     wedged storage engine makes every write fail while the whole
+    #     indication path stays green (live, 2026-10-24).
+    #   * CCC last: it is downstream of KPM and answers `skipped` while that is
+    #     unhealthy, so the first failing gate still names the layer to fix.
+    #
+    # With one stack this is exactly the previous behaviour.
     # -----------------------------------------------------------------------
-    - name: reconcile
+    - name: reconcile-all
+      steps:
+        - - name: ric
+            template: chain-ric
+
+        # One iteration per gNB/core stack, sequentially.
+        - - name: stack
+            template: reconcile-stack
+            withParam: "{{workflow.parameters.stacks}}"
+            arguments:
+              parameters:
+                - name: nsCore
+                  value: "{{item.nsCore}}"
+                - name: nsRan
+                  value: "{{item.nsRan}}"
+
+        # The simulated radio, when the scenario has one. Checked after the
+        # real stack for the same reason the gates are ordered: the first
+        # non-healthy layer is the one to act on, and a missing NORI is easier
+        # to read once core/gNB are known to be fine.
+        - - name: nori
+            template: chain-nori
+            when: "{{workflow.parameters.noriGate}} == true"
+
+        - - name: influx
+            template: chain-influx
+
+        - - name: xapp
+            template: chain-xapp
+
+        - - name: ccc
+            template: chain-ccc
+
+        # The decider runs once PER STACK, so one stack failing can never be
+        # masked by another stack passing.
+        - - name: assert
+            template: assert-stack
+            withParam: "{{workflow.parameters.stacks}}"
+            arguments:
+              parameters:
+                - name: nsCore
+                  value: "{{item.nsCore}}"
+                - name: nsRan
+                  value: "{{item.nsRan}}"
+
+    # -----------------------------------------------------------------------
+    # chain-ric — RIC internals.  SINGLETON: one RIC serves every radio.
+    # -----------------------------------------------------------------------
+    - name: chain-ric
       steps:
         # --- 1. RIC internal health (independent of any gNB) ---------------
         - - name: check-ric
@@ -218,151 +300,6 @@ spec:
               parameters:
                 - {name: script, value: verify-ric.sh}
 
-        # --- 2. core + gNB (opt-in: see the gnbGate parameter) ----------------
-        - - name: check-gnb
-            template: gate
-            when: "{{workflow.parameters.gnbGate}} == true"
-            arguments:
-              parameters:
-                - {name: script, value: verify-gnb.sh}
-
-        - - name: fix-gnb
-            template: remediate
-            # The gnbGate check comes first so this is false whenever the gNB
-            # steps are disabled, regardless of the second clause.
-            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
-
-        - - name: settle-gnb
-            template: wait
-            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
-            continueOn:
-              failed: true
-            arguments:
-              parameters:
-                - {name: script, value: verify-gnb.sh}
-
-        # --- 3. transport network (Mininet + ONOS) --------------------------
-        #
-        # The conditionality lives in verify-mininet.sh, not in a `when`
-        # expression: the script decides whether the evidence points at the
-        # transport and returns "skipped" when it does not. Running one short pod
-        # per loop to say "skipped" is cheaper than an Argo expression that
-        # cannot be validated without a live Argo instance, and it means the same
-        # judgement is testable by hand with ./scripts/verify-mininet.sh.
-        #
-        # "skipped" is not a failure: assert-healthy tolerates it but prints it,
-        # so "we did not check" is never confused with "it is fine".
-        - - name: check-mininet
-            template: gate
-            arguments:
-              parameters:
-                - {name: script, value: verify-mininet.sh}
-
-        - - name: fix-mininet
-            template: remediate
-            when: "'{{steps.check-mininet.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-mininet.outputs.parameters.verdict}}' != 'skipped'"
-
-        # --- 4. InfluxDB — the KPM xApp's write target ----------------------
-        #
-        # Not a dashboard concern: the xApp gate's "metric writes" claim is
-        # unsatisfiable when this layer is wedged, and no amount of restarting
-        # the xApp can change that. The gate re-derives the verdict from the
-        # storage engine's own timeout counter.
-        - - name: check-influx
-            template: gate
-            arguments:
-              parameters:
-                - {name: script, value: verify-influx.sh}
-
-        - - name: fix-influx
-            template: remediate
-            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
-
-        - - name: settle-influx
-            # wait-short: restarting the StatefulSet takes seconds-to-a-minute
-            # (WAL replay), not a rollout of the whole RIC.
-            template: wait-short
-            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
-            continueOn:
-              failed: true
-            arguments:
-              parameters:
-                - {name: script, value: verify-influx.sh}
-
-        # --- 5. xApp (only meaningful once the RIC corroborates the gNB) ----
-        - - name: check-xapp
-            template: gate
-            arguments:
-              parameters:
-                - {name: script, value: verify-xapp.sh}
-
-        - - name: fix-xapp
-            template: remediate
-            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
-
-        - - name: settle-xapp
-            template: wait
-            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
-            continueOn:
-              failed: true
-            arguments:
-              parameters:
-                - {name: script, value: verify-xapp.sh}
-
-        # --- 6. CCC slicing xApp (opt-in: see the cccGate parameter) --------
-        #
-        # A second xApp, and a different question: verify-xapp.sh asks whether
-        # KPM indications are being received and written; verify-ccc-xapp.sh
-        # asks whether a RICcontrolRequest is leaving the xApp and coming back
-        # acknowledged by the gNB. There is no subscription to check here.
-        #
-        # The KPM dependency is enforced inside the script, not with a `when`
-        # expression, so the same judgement is testable by hand:
-        #     ./scripts/verify-ccc-xapp.sh        # answers `skipped` if KPM is not healthy
-        #     CCC_REQUIRE_KPM=0 ./scripts/verify-ccc-xapp.sh
-        - - name: check-ccc
-            template: gate
-            when: "{{workflow.parameters.cccGate}} == true"
-            arguments:
-              parameters:
-                - {name: script, value: verify-ccc-xapp.sh}
-
-        # Only verdicts remediation can ACT on start the fix/settle pair.
-        #
-        # `remediate.sh` restarts the CCC xApp for exactly two tokens:
-        # gate:ccc and gate:ccc-control. Everything else is deliberately
-        # report-only (ack/failure mean the request left the xApp and the RAN
-        # did not honour it; discovery means the gNB does not advertise
-        # E2SM-CCC; deps means the pod is not deployed; unknown means nothing
-        # could be determined). Running a 4-minute settle loop for a verdict no
-        # restart can change produced a red step on every pass — observed
-        # repeatedly on 2026-10-27 — while assert-healthy passed moments later
-        # because the CCC ACK had simply been routed to another xApp.
-        #
-        # Kept as a chain of != rather than an `||` of the two actionable
-        # tokens: the `!=` form is the one verified against this Argo version's
-        # when-expression parser (and every verdict is single-quoted, which the
-        # colons in gate:* tokens require).
-        - - name: fix-ccc
-            template: remediate
-            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
-
-        - - name: settle-ccc
-            # wait-short, not wait: a restarted xApp re-sends within
-            # test_interval_seconds (10 s), so the long backoff would only
-            # spend the workflow's deadline.
-            template: wait-short
-            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
-            continueOn:
-              failed: true
-            arguments:
-              parameters:
-                - {name: script, value: verify-ccc-xapp.sh}
-
-        # --- 7. the single decider -----------------------------------------
-        - - name: assert-healthy
-            template: assert-healthy
-
     # -----------------------------------------------------------------------
     # gate — run a verify script once, publish the verdict. Never fails.
     # -----------------------------------------------------------------------
@@ -370,6 +307,12 @@ spec:
       inputs:
         parameters:
           - name: script
+          # Which stack to look at.  The defaults keep every pre-fan-out call
+          # site working unchanged; the fan-out overrides them per item.
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
       outputs:
         parameters:
           - name: verdict
@@ -393,6 +336,11 @@ spec:
             echo "verdict=$(cat /out/verdict) rc=${rc}"
             # Gates report, they do not fail. assert-healthy decides.
             exit 0
+        env:
+          - name: NS_CORE
+            value: "{{inputs.parameters.nsCore}}"
+          - name: NS_RAN
+            value: "{{inputs.parameters.nsRan}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -419,6 +367,10 @@ spec:
       inputs:
         parameters:
           - name: script
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
       # backoff.maxDuration is a TOTAL deadline for the whole retry node, NOT a
       # per-retry cap — see the CRD description: "the maximum amount of time
       # allowed for a workflow in the backoff strategy". At the old
@@ -445,6 +397,11 @@ spec:
         command: [/bin/bash, -c]
         args:
           - "bash /scripts/{{inputs.parameters.script}}"
+        env:
+          - name: NS_CORE
+            value: "{{inputs.parameters.nsCore}}"
+          - name: NS_RAN
+            value: "{{inputs.parameters.nsRan}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -467,6 +424,10 @@ spec:
       inputs:
         parameters:
           - name: script
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
       retryStrategy:
         limit: "6"
         retryPolicy: Always
@@ -480,6 +441,11 @@ spec:
         command: [/bin/bash, -c]
         args:
           - "bash /scripts/{{inputs.parameters.script}}"
+        env:
+          - name: NS_CORE
+            value: "{{inputs.parameters.nsCore}}"
+          - name: NS_RAN
+            value: "{{inputs.parameters.nsRan}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -501,6 +467,12 @@ spec:
     # exactly one place that turns state into a red workflow.
     # -----------------------------------------------------------------------
     - name: remediate
+      inputs:
+        parameters:
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]
@@ -519,6 +491,10 @@ spec:
             value: "{{workflow.parameters.dryRun}}"
           - name: MIN_RESTART_INTERVAL
             value: "{{workflow.parameters.cooldown}}"
+          - name: NS_CORE
+            value: "{{inputs.parameters.nsCore}}"
+          - name: NS_RAN
+            value: "{{inputs.parameters.nsRan}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -537,6 +513,12 @@ spec:
     # from fresh state and retry the full set.
     # -----------------------------------------------------------------------
     - name: assert-healthy
+      inputs:
+        parameters:
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
       outputs:
         parameters:
           - name: summary
@@ -562,6 +544,12 @@ spec:
               scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
             else
               scripts="verify-core.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
+            fi
+            # NORI is an optional radio: checked only when the scenario has one,
+            # and placed after the RIC because a simulator that cannot reach
+            # E2Term is a secondary symptom of a RIC that is not there.
+            if [ "{{workflow.parameters.noriGate}}" = "true" ]; then
+              scripts="$scripts verify-nori.sh"
             fi
             # CCC after the KPM xApp: it defers to that gate, so the first
             # non-healthy line in the summary names the layer to fix.
@@ -617,6 +605,11 @@ spec:
                 [ "$delay" -le 120 ] || delay=120
               fi
             done
+        env:
+          - name: NS_CORE
+            value: "{{inputs.parameters.nsCore}}"
+          - name: NS_RAN
+            value: "{{inputs.parameters.nsRan}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -627,3 +620,262 @@ spec:
             defaultMode: 0755
         - name: out
           emptyDir: {}
+
+    # =======================================================================
+    # Per-stack and singleton layers used by `reconcile-all`.
+    # =======================================================================
+
+    # -----------------------------------------------------------------------
+    # reconcile-stack — core, gNB and the transport path, for ONE stack.
+    #
+    # `nsCore`/`nsRan` come from the `stacks` item, so every gate here looks at
+    # exactly one stack's namespaces.  Two radios sharing a core simply produce
+    # two items with the same `nsCore`: the core checks run twice (read-only and
+    # cheap) and each radio is still checked in its own namespace.
+    #
+    # The core is checked BEFORE the gNB: a gNB cannot attach to an AMF that is
+    # not serving.
+    # -----------------------------------------------------------------------
+    - name: reconcile-stack
+      inputs:
+        parameters:
+          - name: nsCore
+          - name: nsRan
+      steps:
+        - - name: check-core
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-core.sh}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: fix-core
+            template: remediate
+            when: "'{{steps.check-core.outputs.parameters.verdict}}' != 'healthy'"
+            arguments:
+              parameters:
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: settle-core
+            template: wait
+            when: "'{{steps.check-core.outputs.parameters.verdict}}' != 'healthy'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-core.sh}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        # The gnbGate check comes first in every `when` below, so a disabled
+        # gate makes all of them false regardless of the second clause.
+        - - name: check-gnb
+            template: gate
+            when: "{{workflow.parameters.gnbGate}} == true"
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb.sh}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: fix-gnb
+            template: remediate
+            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
+            arguments:
+              parameters:
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: settle-gnb
+            template: wait
+            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb.sh}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        # The conditionality lives in verify-mininet.sh, not in a `when`
+        # expression: the script decides whether the evidence points at the
+        # transport and answers "skipped" when it does not, which keeps the same
+        # judgement testable by hand with ./scripts/verify-mininet.sh.
+        # "skipped" is not a failure: assert-healthy tolerates it but prints it.
+        - - name: check-mininet
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-mininet.sh}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: fix-mininet
+            template: remediate
+            when: "'{{steps.check-mininet.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-mininet.outputs.parameters.verdict}}' != 'skipped'"
+            arguments:
+              parameters:
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+    # -----------------------------------------------------------------------
+    # assert-stack — the decider, once per stack.
+    #
+    # Running it per stack is what keeps attribution honest: one stack failing
+    # can never be masked by another stack passing.
+    # -----------------------------------------------------------------------
+    - name: assert-stack
+      inputs:
+        parameters:
+          - name: nsCore
+          - name: nsRan
+      steps:
+        - - name: assert-healthy
+            template: assert-healthy
+            arguments:
+              parameters:
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+    # -----------------------------------------------------------------------
+    # chain-nori — the ns-3 simulator (NORI), an OPTIONAL radio.  SINGLETON.
+    #
+    # It is not a chart and has no release to roll back, so the only remedy is
+    # a pod restart, which is what `remediate` does for a Deployment that is not
+    # available.  The actionable verdicts are therefore only the ones a restart
+    # can change:
+    #
+    #   gate:nori-missing   the Deployment is gone -- `apply`, not restart
+    #   gate:nori-pod       deployed but not available / crash-looping
+    #   gate:nori-e2        running, but no E2 traffic in its log
+    #
+    # `missing` is deliberately NOT actioned: there is nothing to restart, and
+    # letting `remediate` run would spend the cooldown changing nothing.
+    # assert-healthy still reports it, so the run ends red.
+    #
+    # The opt-in gate lives on the CALLING step in reconcile-all, not here: this
+    # template is simply "check NORI", and repeating the parameter check in
+    # every `when` would make it unusable outside that fan-out.
+    # -----------------------------------------------------------------------
+    - name: chain-nori
+      steps:
+        - - name: check-nori
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-nori.sh}
+
+        - - name: fix-nori
+            template: remediate
+            when: "'{{steps.check-nori.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-nori.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-nori.outputs.parameters.verdict}}' != 'gate:nori-missing'"
+
+        - - name: settle-nori
+            template: wait
+            when: "'{{steps.check-nori.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-nori.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-nori.outputs.parameters.verdict}}' != 'gate:nori-missing'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-nori.sh}
+
+    # -----------------------------------------------------------------------
+    # chain-influx — InfluxDB is the KPM xApp's write target.  SINGLETON.
+    #
+    # Not a dashboard concern: the xApp gate's "metric writes" claim is
+    # unsatisfiable when this layer is wedged, and no amount of restarting the
+    # xApp can change that. The gate re-derives the verdict from the storage
+    # engine's own timeout counter.
+    # -----------------------------------------------------------------------
+    - name: chain-influx
+      steps:
+        - - name: check-influx
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-influx.sh}
+
+        - - name: fix-influx
+            template: remediate
+            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
+
+        - - name: settle-influx
+            # wait-short: restarting the StatefulSet takes seconds-to-a-minute
+            # (WAL replay), not a rollout of the whole RIC.
+            template: wait-short
+            when: "'{{steps.check-influx.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-influx.outputs.parameters.verdict}}' != 'skipped'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-influx.sh}
+
+    # -----------------------------------------------------------------------
+    # chain-xapp — the KPM xApp.  SINGLETON: one xApp subscribes to every
+    # connected E2 node, so it is checked once however many radios exist.
+    # -----------------------------------------------------------------------
+    - name: chain-xapp
+      steps:
+        - - name: check-xapp
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-xapp.sh}
+
+        - - name: fix-xapp
+            template: remediate
+            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
+
+        - - name: settle-xapp
+            template: wait
+            when: "'{{steps.check-xapp.outputs.parameters.verdict}}' != 'healthy'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-xapp.sh}
+
+    # -----------------------------------------------------------------------
+    # chain-ccc — the CCC slicing xApp.  SINGLETON, and downstream of KPM.
+    #
+    # verify-xapp.sh asks whether KPM indications are being received and
+    # written; verify-ccc-xapp.sh asks whether a RICcontrolRequest is leaving
+    # the xApp and coming back acknowledged by the gNB.  There is no
+    # subscription to check here, and the KPM dependency is enforced inside the
+    # script rather than with a `when`, so the same judgement is testable by
+    # hand:
+    #     ./scripts/verify-ccc-xapp.sh        # answers `skipped` if KPM is unwell
+    #
+    # Only verdicts remediation can ACT on start the fix/settle pair: a restart
+    # changes nothing for gate:ccc-ack / -failure / -discovery / -deps /
+    # unknown, so those are report-only.  Running a 4-minute settle for them
+    # produced a red step on every pass while assert-healthy passed moments
+    # later (live, 2026-10-27).
+    #
+    # Kept as a chain of != rather than an `||` of the two actionable tokens: the
+    # `!=` form is the one verified against this Argo version's parser, and every
+    # verdict is single-quoted because gate:* tokens contain colons.
+    # -----------------------------------------------------------------------
+    - name: chain-ccc
+      steps:
+        - - name: check-ccc
+            template: gate
+            when: "{{workflow.parameters.cccGate}} == true"
+            arguments:
+              parameters:
+                - {name: script, value: verify-ccc-xapp.sh}
+
+        - - name: fix-ccc
+            template: remediate
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
+
+        - - name: settle-ccc
+            template: wait-short
+            when: "{{workflow.parameters.cccGate}} == true && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-ack' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-failure' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-discovery' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'gate:ccc-deps' && '{{steps.check-ccc.outputs.parameters.verdict}}' != 'unknown'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-ccc-xapp.sh}
+

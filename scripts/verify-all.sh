@@ -8,6 +8,12 @@
 # Usage:
 #   ./verify-all.sh              # summary table, exit 1 if anything is unhealthy
 #   PROBE=1 ./verify-all.sh      # also dump raw API responses and log matches
+#   NORI_ENABLED=1 ./verify-all.sh   # include the optional ns-3 simulator
+#
+# NORI is off by default here: it only exists when the scenario enables it, and
+# a permanent `gate:nori-missing` row on a testbed without a simulator is the
+# kind of noise that hides a real fault. The Argo loop makes the same choice
+# from `noriGate`, which `runner apply` renders from testbed.yaml.
 #
 # Not used by the Workflow — the loop runs gates as separate steps so each one
 # gets its own pod, logs and retry policy.
@@ -19,6 +25,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-gnb.sh"
 # shellcheck source=verify-ric.sh
 . "${SCRIPT_DIR}/verify-ric.sh"
+# shellcheck source=verify-nori.sh
+. "${SCRIPT_DIR}/verify-nori.sh"
 # shellcheck source=verify-mininet.sh
 . "${SCRIPT_DIR}/verify-mininet.sh"
 # shellcheck source=verify-influx.sh
@@ -48,6 +56,13 @@ echo >&2
 record "core"        "$(core_gate)"
 record "gnb"         "$(gnb_gate)"
 record "ric"         "$(ric_gate)"
+# After ric: a simulator that cannot reach E2Term is a secondary symptom of a
+# RIC that is not there, so the RIC line is the one to act on.
+if [ "${NORI_ENABLED:-0}" = "1" ]; then
+    record "nori"    "$(nori_gate)"
+else
+    record "nori"    "$V_SKIPPED"
+fi
 record "mininet"     "$(mininet_gate)"
 # Before xapp on purpose: it is the xApp's write target, so the first
 # non-healthy line should name that layer rather than the xApp.
