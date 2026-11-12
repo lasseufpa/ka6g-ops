@@ -9,7 +9,7 @@ OPS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 REGISTRY="${REGISTRY:-10.10.61.41:32000}"
 IMAGE="${IMAGE:-ka6g-ops}"
-TAG="${TAG:-0.1.0}"
+TAG="${TAG:-0.1.1}"
 KUBECTL_VERSION="${KUBECTL_VERSION:-v1.35.1}"
 
 FULL="${REGISTRY}/${IMAGE}:${TAG}"

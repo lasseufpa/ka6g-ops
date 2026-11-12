@@ -162,7 +162,18 @@ gnb_gate() {
         echo "$V_UNKNOWN"
         return
     fi
-    log "gNB log: $(printf '%s\n' "$GNB_LOG_CACHE" | wc -l) line(s) read (bounded head+tail)"
+    local gnb_log_src gnb_log_count
+    gnb_log_src=$(gnb_log_source)
+    gnb_log_count=$(printf '%s\n' "$GNB_LOG_CACHE" | wc -l)
+    if [ "$gnb_log_src" = "stdout" ]; then
+        # Say it out loud: a fallback read that silently looks like the normal
+        # one is how a missing log file gets investigated as an E2 fault.
+        log_warn "gNB log: $gnb_log_count line(s) read from the container's stdout"
+        log_warn "    ($GNB_LOG_FILE is missing or unreadable in the pod, and"
+        log_warn "    the kubelet rotates stdout — startup lines may be gone)"
+    else
+        log "gNB log: $gnb_log_count line(s) read from $GNB_LOG_FILE (bounded head+tail)"
+    fi
 
     # --- 1. precondition: the core must be able to serve us -----------------
     local core

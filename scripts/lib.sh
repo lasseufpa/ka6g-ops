@@ -128,10 +128,30 @@ GNB_LOG_TAIL="${GNB_LOG_TAIL:-8000}"
 
 # SCTP peer ports, read from the live gNB config (cu_cp.amf.port / e2.port):
 #   172.21.6.94:38412    open5gs-amf (core)
-#   10.233.21.173:36421  service-ricplt-e2term-sctp-alpha (ricplt)
+#   10.233.16.5:36422    service-ricplt-e2term-sctp-alpha (ricplt)
 # N2 is SCTP to the AMF; E2 is SCTP to e2term.
 GNB_N2_PEER_PORT="${GNB_N2_PEER_PORT:-38412}"
-GNB_E2_PEER_PORT="${GNB_E2_PEER_PORT:-36421}"
+
+# e2term_service_port -- the SCTP Service port the gNB must dial.
+#
+# Derived, never typed. The port is a property of the installed near-RT RIC: a
+# reinstall from a different ric-dep release moved this testbed from 36421 to
+# 36422, and a gate pinned to the old number reports "E2 down" while the gNB log
+# says "E2 Setup procedure successful" and the xApps are receiving indications.
+# 36421 stays as the fallback for a cluster where the Service cannot be read.
+E2TERM_SVC="${E2TERM_SVC:-service-ricplt-e2term-sctp-alpha}"
+E2TERM_NS="${E2TERM_NS:-ricplt}"
+
+e2term_service_port() {
+    local port=""
+    if command -v kubectl >/dev/null 2>&1; then
+        port="$(kubectl -n "$E2TERM_NS" get service "$E2TERM_SVC" \
+            -o jsonpath='{.spec.ports[0].port}' 2>/dev/null)"
+    fi
+    printf '%s' "${port:-36421}"
+}
+
+GNB_E2_PEER_PORT="${GNB_E2_PEER_PORT:-$(e2term_service_port)}"
 
 # e2mgr inventory-name prefixes for the split OCUDU gNB E2 functions.
 GNB_E2_EXPECTED_NODE_PREFIXES="${GNB_E2_EXPECTED_NODE_PREFIXES:-gnb_ gnbc_ gnbd_}"
@@ -910,16 +930,77 @@ log_grep() {
 # this in lib.sh breaks what would otherwise be a cycle.
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-# gNB log access — reads the FILE inside the container, not stdout.
+# gNB log access — reads the FILE inside the container, with stdout as fallback.
 #
-# See the GNB_LOG_FILE note above: `kubectl logs` on this pod returns only the
-# metrics table. Bounded head + tail, in that order, so that a line-number
-# comparison still means "earlier line = earlier event".
+# The gNB writes its real log to GNB_LOG_FILE (a hostPath), and that file is the
+# authoritative source: it is complete (setup lines are at the top) and it is
+# what the container itself considers its log.  Bounded head + tail, in that
+# order, so that a line-number comparison still means "earlier line = earlier
+# event".
+#
+# Why the file is read with `kubectl exec` and not `kubectl logs`: the exec runs
+# INSIDE the pod, so this works from any machine that has cluster access — the
+# admin host does not need the hostPath itself.
+#
+# Fallback: if the file is missing or unreadable inside the container (a
+# different gNB implementation, a chart that does not mount the hostPath), the
+# same evidence is taken from the container's stdout and windowed identically.
+# It is a best effort — the kubelet rotates stdout (~10 MB), so a long-running
+# gNB can lose its startup section — which is why the file stays the primary
+# source and the gate says which one it used.
 # ---------------------------------------------------------------------------
+
+# gnb_log_source — "file" if GNB_LOG_FILE is readable inside the gNB container,
+# else "stdout". Prints nothing when there is no pod to ask.
+gnb_log_source() {
+    local pod
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 0
+    if kubectl -n "$NS_RAN" exec "$pod" -c "$GNB_CONTAINER_NAME" -- \
+        test -r "$GNB_LOG_FILE" >/dev/null 2>&1; then
+        echo "file"
+    else
+        echo "stdout"
+    fi
+}
+
+# gnb_log_lines_from_stdout — the fallback source, windowed like the file.
+#
+# `kubectl logs` only returns the current container file, so the head window is
+# only as old as the last rotation; the windowing itself is the same (whole log
+# when it fits, disjoint head+tail when it does not) so gnb_log_verdict()'s
+# line-number comparison keeps its meaning.
+gnb_log_lines_from_stdout() {
+    local pod tmp
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 0
+    tmp=$(mktemp 2>/dev/null) || return 0
+    if ! kubectl -n "$NS_RAN" logs "$pod" -c "$GNB_CONTAINER_NAME" \
+        >"$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 0
+    fi
+    local seen
+    seen=$(head -n $((GNB_LOG_HEAD + GNB_LOG_TAIL)) "$tmp" | wc -l)
+    if [ "${seen:-0}" -lt $((GNB_LOG_HEAD + GNB_LOG_TAIL)) ]; then
+        cat "$tmp"
+    else
+        head -n "$GNB_LOG_HEAD" "$tmp"
+        tail -n "$GNB_LOG_TAIL" "$tmp"
+    fi
+    rm -f "$tmp"
+}
+
 gnb_log_lines() {
     local pod
     pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
     [ -n "$pod" ] || return 0
+
+    if [ "$(gnb_log_source)" = "stdout" ]; then
+        probe "gNB log file $GNB_LOG_FILE unreadable in the pod; using the container stdout"
+        gnb_log_lines_from_stdout
+        return
+    fi
     # The head+tail windows must NOT overlap. If they do, every early line is
     # emitted twice and the duplicate lands at a HIGHER line number than the
     # original — so a failure that happened BEFORE a success is scored as

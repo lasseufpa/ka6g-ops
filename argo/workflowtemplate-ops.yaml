@@ -89,7 +89,7 @@ spec:
     parameters:
       # Must match the tag pushed by image/build.sh.
       - name: image
-        value: 10.10.61.41:32000/ka6g-ops:0.1.0
+        value: 10.10.61.41:32000/ka6g-ops:0.1.1
       # Safe default for manually submitted workflows. The CronWorkflow
       # explicitly overrides this to false to enable supported remediations.
       - name: dryRun
