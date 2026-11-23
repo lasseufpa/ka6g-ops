@@ -15,7 +15,9 @@ ARG KUBECTL_VERSION=v1.35.1
 FROM alpine:3.20
 
 ARG KUBECTL_VERSION
-# jq is used by nothing yet but is worth having for ad-hoc probes from a step pod.
+# jq parses SIM_RELEASES (the simulated fleet the runner renders into the
+# workflow arguments) in verify-ueransim.sh; otherwise it is for ad-hoc probes
+# from a step pod.
 RUN apk add --no-cache bash curl jq ca-certificates iproute2 ethtool \
  && curl -fsSLo /usr/local/bin/kubectl \
       "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \

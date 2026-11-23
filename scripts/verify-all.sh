@@ -9,6 +9,7 @@
 #   ./verify-all.sh              # summary table, exit 1 if anything is unhealthy
 #   PROBE=1 ./verify-all.sh      # also dump raw API responses and log matches
 #   NORI_ENABLED=1 ./verify-all.sh   # include the optional ns-3 simulator
+#   SIM_GATE=1 SIM_RELEASES='[...]' ./verify-all.sh   # include the simulated RAN
 #
 # NORI is off by default here: it only exists when the scenario enables it, and
 # a permanent `gate:nori-missing` row on a testbed without a simulator is the
@@ -29,6 +30,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-nori.sh"
 # shellcheck source=verify-mininet.sh
 . "${SCRIPT_DIR}/verify-mininet.sh"
+# shellcheck source=verify-ueransim.sh
+. "${SCRIPT_DIR}/verify-ueransim.sh"
 # shellcheck source=verify-influx.sh
 . "${SCRIPT_DIR}/verify-influx.sh"
 # shellcheck source=verify-xapp.sh
@@ -55,6 +58,21 @@ echo >&2
 
 record "core"        "$(core_gate)"
 record "gnb"         "$(gnb_gate)"
+# After gnb: a simulated gNB that is not attached is usually a simulated gNB
+# that is not running, and the real-RAN line says so first.
+#
+# Off unless the scenario actually deploys a simulator, mirroring `simGate` in
+# the WorkflowTemplate: a permanent `skipped` row on a testbed with no
+# simulator is noise. SIM_RELEASES carries the fleet exactly as `runner apply`
+# renders it into the workflow parameters:
+#   SIM_GATE=1 SIM_RELEASES='[{"ns":"sim","release":"ueransim-core1",
+#                              "gnbs":[{"id":"sim-1","ues":10}]}]' \
+#     ./verify-all.sh
+if [ "${SIM_GATE:-0}" = "1" ]; then
+    record "ueransim" "$(ueransim_gate)"
+else
+    record "ueransim" "$V_SKIPPED"
+fi
 record "ric"         "$(ric_gate)"
 # After ric: a simulator that cannot reach E2Term is a secondary symptom of a
 # RIC that is not there, so the RIC line is the one to act on.

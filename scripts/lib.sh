@@ -347,6 +347,34 @@ deploy_exists() {
     kubectl -n "$1" get deploy "$2" >/dev/null 2>&1
 }
 
+# sts_exists <ns> <name>
+sts_exists() {
+    kubectl -n "$1" get sts "$2" >/dev/null 2>&1
+}
+
+# sts_pods <ns> <name> — the LIVE (Running, not terminating) pods of a
+# StatefulSet, one per line.  <name> must be the exact StatefulSet name: the
+# match is `<name>-<ordinal>`, so a similarly named release cannot leak in.
+sts_pods() {
+    kubectl -n "$1" get pods \
+        -o jsonpath='{range .items[*]}{.metadata.deletionTimestamp}{"\t"}{.status.phase}{"\t"}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+        | awk -F'\t' -v n="$2" '
+            $1 == "" && $2 == "Running" && index($3, n "-") == 1 {
+                rest = substr($3, length(n) + 2)
+                if (rest ~ /^[0-9]+$/) print $3
+            }'
+}
+
+# sts_ready <ns> <name> — every replica is ready, and there is at least one.
+# The StatefulSet may still be rolling; `replicas` is what the release asked
+# for, so a partially ready fleet is NOT ready.
+sts_ready() {
+    local ns="$1" name="$2" ready want
+    want=$(kubectl -n "$ns" get sts "$name" -o jsonpath='{.spec.replicas}' 2>/dev/null)
+    ready=$(kubectl -n "$ns" get sts "$name" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+    [ -n "$want" ] && [ "${want:-0}" -gt 0 ] && [ "${ready:-0}" -ge "$want" ]
+}
+
 # wait_rollout <ns> <kind/name> <timeout> — used by remediate.sh
 wait_rollout() {
     kubectl -n "$1" rollout status "$2" --timeout="$3" >&2

@@ -118,10 +118,29 @@ which restarting the xApp does fix.
 Fail-fast on the **highest** layer first — the opposite of debugging
 bottom-up from whichever log you happened to read.
 
+## The simulated RAN
+
+A `kind: ueransim` fleet is a **leaf** in this graph, like an xApp: it owns
+nothing another gate depends on, and nothing it caches is invalidated by a RIC
+restart — there is no E2 at all. What it does own is the *sessions* its UEs hold
+inside the core's SMF, which is why the two cannot be judged together:
+
+| Verdict | Action | Why |
+| --- | --- | --- |
+| `gate:ueransim-pod` | restart the gNB/UE StatefulSet whose replicas are unready | The pod, not the config, is what changed. Re-derived from live state, so a healthy member of the fleet is never bounced alongside a broken one. |
+| `gate:ueransim-ues` | restart the UE StatefulSet | The gNB is ready (NGAP up, SCTP to the AMF), so the stale half is the UE's registration. |
+| `gate:ueransim-missing` | **needs a human** | An absent release is a fact about the scenario, not a fault. A restart cannot create an object; `runner apply` can. |
+| `gate:ueransim-deps` | **needs a human** | The namespace is unreadable, so nothing about the fleet is known. |
+
+The gate runs only when the scenario deploys a fleet (`simGate`), and it is
+given the fleet (`sims`) rather than discovering it: a release the config no
+longer describes must not be kept alive by the loop.
+
 ## Where this is implemented
 
 * `scripts/verify-core.sh`, `verify-ric.sh`, `verify-gnb.sh`, `verify-influx.sh`,
-  `verify-xapp.sh`, `verify-ccc-xapp.sh` — produce the gates above.
+  `verify-xapp.sh`, `verify-ccc-xapp.sh`, `verify-ueransim.sh` — produce the gates
+  above.
 * `scripts/remediate.sh` — the executable form of the matrix. **This file is the
   source of truth** for the actual cascade; the table above is documentation.
   If they disagree, the script wins — fix the table.
@@ -150,5 +169,6 @@ tree on the worker at pod start.
 1. Add its row here: what it owns, what it caches, who it invalidates.
 2. Teach a verify script to produce a `gate:<name>` token for it.
 3. Add a `case` arm in `remediate.sh` listing owner → cachers, in that order.
-4. Add the gate as a step in `argo/workflowtemplate-ops.yaml`, in dependency
-   order, and to the script list in its `assert-healthy` template.
+4. Add the gate as a step in `argo/workflowtemplate-ops.yaml` — in the parallel
+   layer group if it does not depend on another layer, otherwise inside a
+   sequential chain — and to the script list in its `assert-healthy` template.

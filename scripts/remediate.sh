@@ -44,6 +44,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-xapp.sh"
 # shellcheck source=verify-ccc-xapp.sh
 . "${SCRIPT_DIR}/verify-ccc-xapp.sh"
+# shellcheck source=verify-ueransim.sh
+. "${SCRIPT_DIR}/verify-ueransim.sh"
 
 DRY_RUN="${DRY_RUN:-true}"
 MIN_RESTART_INTERVAL="${MIN_RESTART_INTERVAL:-300}"
@@ -395,6 +397,54 @@ remediate() {
             run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"
             ;;
 
+        # --- simulated RAN (UERANSIM) ----------------------------------------
+        #
+        # The fleet has no state anybody else caches: a gNB StatefulSet holds
+        # its own NGAP association, a UE StatefulSet its own registrations.  It
+        # is a leaf of the core, so the only arm that ever restarts it is this
+        # one, and only for the two verdicts a restart can change.
+        #
+        # The targets are RE-DERIVED here instead of being taken from the
+        # verdict, so a member of the fleet that has recovered (or was never
+        # broken) is not bounced along with the broken one.
+        gate:ueransim-pod)
+            local targets
+            targets=$(ueransim_unready_targets)
+            if [ -z "$targets" ]; then
+                log "gate '$1': no simulated StatefulSet is unready any more — nothing to restart"
+                return 0
+            fi
+            log "gate '$1': restarting the simulated StatefulSets that are not ready"
+            # shellcheck disable=SC2086  # the targets are one per word, by design
+            run $targets
+            ;;
+
+        gate:ueransim-ues)
+            local targets
+            targets=$(ueransim_detached_targets)
+            if [ -z "$targets" ]; then
+                log "gate '$1': every simulated UE has a session again — nothing to restart"
+                return 0
+            fi
+            log "gate '$1': UEs are up but hold no PDU session -> restart their StatefulSets"
+            # shellcheck disable=SC2086
+            run $targets
+            ;;
+
+        gate:ueransim-missing)
+            log_err "gate 'ueransim-missing': a simulated gNB/UE StatefulSet is not"
+            log_err "deployed. A restart cannot create it — re-run 'python -m runner apply'"
+            log_err "(or check that the UERANSIM release installed cleanly)."
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        gate:ueransim-deps)
+            log_err "gate 'ueransim-deps': the simulated RAN's namespace could not be read."
+            log_err "That is an RBAC problem in the step pod, not a runtime fault:"
+            log_err "  kubectl auth can-i list statefulsets -n <sim ns> --as=system:serviceaccount:argo:ka6g-ops"
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
         # --- CCC slicing xApp ------------------------------------------------
         # A second xApp, and a second leaf. It is judged only when the KPM gate
         # is healthy (verify-ccc-xapp.sh answers `skipped` otherwise), so a CCC
@@ -442,9 +492,9 @@ remediate() {
         # --- transport network (Mininet + ONOS) ------------------------------
         #
         # Every one of these is report-only, deliberately. The Mininet topology
-        # is sourced from a hostPath tree on the worker (/opt/mininet/runtime)
-        # and re-created at pod start, so a blind restart can plausibly make
-        # things worse instead of better.
+        # comes from the chart ConfigMap and the pod's namespaces are re-created
+        # at pod start, so a blind restart can plausibly make things worse
+        # instead of better.
         #
         # The natural candidate to promote later is gate:mininet-path ->
         # restart mininet, then the gNB. Promote it only after you have watched
@@ -524,6 +574,8 @@ remediate() {
 #   core   — a dead core starves the gNB; do not blame the RAN for it
 #   gnb    — its own N2/E2 view; escalates to the RIC internally when the RIC
 #            is the broken party (see verify-gnb.sh)
+#   ueransim — the simulated RAN: a leaf of the core, so it is judged after it
+#            and never blames (or restarts) anything else
 #   ric    — internal health + corroboration of the gNB's claim
 #   influx — the KPM xApp's write target. BEFORE the xApp, so a DB-wide fault
 #            is never misattributed to the xApp (which is what made the loop
@@ -535,8 +587,8 @@ remediate() {
 # ---------------------------------------------------------------------------
 auto_gate() {
     local v
-    for v in "$(core_gate)" "$(gnb_gate)" "$(ric_gate)" "$(influx_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
-        if [ "$v" != "$V_HEALTHY" ]; then
+    for v in "$(core_gate)" "$(gnb_gate)" "$(ueransim_gate)" "$(ric_gate)" "$(influx_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
+        if [ "$v" != "$V_HEALTHY" ] && [ "$v" != "$V_SKIPPED" ]; then
             printf '%s' "$v"
             return 0
         fi

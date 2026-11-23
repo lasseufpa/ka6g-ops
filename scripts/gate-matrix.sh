@@ -56,6 +56,13 @@ RUNS=(
     # path checks at all — without this line a broken NAD read and a healthy
     # fabric look identical, which is exactly how divergence 3 hid.
     "verify-mininet.sh|FORCE=1"
+    # The simulated RAN is scenario-dependent: with SIM_RELEASES unset the gate
+    # answers `skipped` in BOTH environments, which agrees and proves nothing.
+    # Export a fleet to exercise the StatefulSet and `exec` paths, which is
+    # where a pod's narrower RBAC shows up:
+    #   SIM_RELEASES='[{"ns":"sim","release":"ueransim-core1","gnbs":[{"id":"sim-1","ues":10}]}]' \
+    #     ./gate-matrix.sh
+    "verify-ueransim.sh|"
 )
 
 tmp=$(mktemp -d)

@@ -127,6 +127,7 @@ ops/
 │   ├── verify-core.sh              # gate: 5G core N2/N3 present
 │   ├── verify-ric.sh               # gates: e2term / e2mgr / sdl / submgr
 │   ├── verify-gnb.sh               # gates: gNB pod, N2 attach, E2 setup
+│   ├── verify-ueransim.sh          # gate: simulated RAN (UERANSIM fleet), conditional
 │   ├── verify-mininet.sh           # gate: emulated transport (OVS + ONOS), conditional
 │   ├── verify-influx.sh            # gate: InfluxDB write path (the xApp's target)
 │   ├── verify-xapp.sh              # gate: xApp process + E2 subscription
@@ -432,11 +433,15 @@ workflowtaskresults.argoproj.io is forbidden: User
 so two loops can never fight):
 
 ```
-check RIC ──broken──> remediate (owner first, then cachers) ──> wait for RIC green
-   │
- healthy
-   └──> wait for gNB (N2 + E2) ──> wait for xApp ──> final recheck
-                                                    └─drift──> remediate once, retry
+                      ┌─ RIC ────────┐
+                      ├─ stack ×N ───┤   core ──> gNB (per gNB/core pair,
+                      ├─ NORI ───────┤              sequential inside the pair)
+   one parallel group ├─ sim ────────┤   check ──> fix ──> settle
+   of step pods       ├─ InfluxDB ───┤
+                      ├─ KPM xApp ───┤
+                      └─ CCC xApp ───┘
+                              │
+                              └─> assert, once per stack ──drift──> remediate once, retry
 ```
 
 * **`gate`** runs a verify script once. `continueOn: failed: true` so the flow
@@ -450,6 +455,41 @@ check RIC ──broken──> remediate (owner first, then cachers) ──> wait
   retries verification with capped backoff. A red workflow therefore means
   **"still broken after the final recovery attempt, needs a human"** — ignore
   the intermediate step colours.
+
+### Why the layers run in parallel
+
+Wall-clock time is dominated by **step pods**, not by the checks: each one pays
+40-90 s of scheduling and start-up to run a script that takes seconds. A linear
+chain of eight pods is therefore a 4-7 minute pass whatever the gates do, and
+adding a layer to that chain costs its full latency.
+
+So the independent layers — RIC, the per-stack chain, NORI, the simulated RAN,
+InfluxDB, the two xApps — sit in **one step group**, and only `assert` waits for
+all of them. The critical path is the longest branch (the per-stack chain: core
+before gNB), so adding the simulator chain costs nothing measurable.
+
+**Measured** (2026-11-23, live testbed, ten step pods incl. the simulated fleet):
+a green pass is now **246-358 s**, against **258-516 s** (median 349) for the nine
+sequential passes before the change. The remaining cost is pod start-up, not
+checking: each step pod needs ~85 s to get its three containers going (`init`,
+`wait`, `main`), and `assert-healthy` deliberately re-runs every gate. Faster than
+this needs *fewer pods* (e.g. one `containerSet` step running the read-only gates
+in a single pod), not more parallelism.
+
+What that trades away, deliberately:
+
+* **Attribution.** The layers no longer report in dependency order, so blame is
+  read from the final `assert-healthy` summary (which keeps the ordered script
+  list) rather than from whichever step ran first.
+* **Remediation overlap.** Two arms can restart their own targets at the same
+  moment. They are different objects; the one target two arms share is the OCUDU
+  gNB (`gate:e2term` vs `gate:core-n2`), where a second `rollout restart` is a
+  no-op on the first one's annotation. The cooldown and the per-target attempt
+  budget still bound it.
+
+The per-stack chain stays sequential on purpose: a gNB cannot attach to an AMF
+that is not serving, and reporting the gNB first would send you to the wrong
+layer.
 
 ### Automatic remediation mode
 
@@ -626,6 +666,60 @@ topology is re-created from a `hostPath` tree on the worker at pod start, so a
 blind restart is as likely to make things worse as better. The natural candidate
 to promote first is `gate:mininet-path` → restart `mininet`, then the gNB — but
 only after you have watched a restart fix it more than once.
+
+## The simulated-RAN gate (UERANSIM)
+
+A scenario may deploy its radio in software: `kind: ueransim` entries in
+`testbed.yaml` become one Helm release per (namespace, core) with N simulated
+gNBs and their UE pods (`testbed.mixed.example.yaml` is a real gNB and a fleet on
+one core). None of the other gates can judge it — there is no E2, no radio
+hardware, and a UERANSIM pod is a **StatefulSet**, so `verify-gnb.sh` does not
+even find it.
+
+`verify-ueransim.sh` answers one question: **is every simulated gNB in the
+configured fleet ready and serving UEs?**
+
+```bash
+SIM_RELEASES='[{"ns":"sim","release":"ueransim-core1",
+                 "gnbs":[{"id":"sim-1","ues":10}]}]' ./scripts/verify-ueransim.sh
+```
+
+The fleet is **input, not discovery**. `runner render` writes the same JSON into
+the workflow's `sims` parameter, so the gate cannot grow a habit of checking
+whatever happens to be running: a release the config no longer describes is not
+silently ignored, it is not looked at — and the loop's `simGate` is `"false"`, so
+the chain does not run at all.
+
+### Three layers, in order
+
+| check | verdict | what it means |
+| --- | --- | --- |
+| release readable, StatefulSets exist | `gate:ueransim-missing` | `apply` recreates them; a restart cannot create an object |
+| every replica ready | `gate:ueransim-pod` | the gNB probe is NGAP-up **and** an SCTP association with the AMF; a UE pod's is "every `nr-ue` process I own is running" |
+| a `uesimtun*` interface exists | `gate:ueransim-ues` | registered and got a PDU session, not merely started |
+
+The third is the one that matters. A ready UE pod says the processes are alive;
+it says nothing about the UE having registered. `uesimtun` exists only after the
+SMF created the session, so without it a fleet whose subscribers were never
+provisioned (wrong IMSI block, subscriber Job not run) looks perfectly healthy —
+which is exactly the failure a simulator-only scenario produces.
+
+### What it will not do
+
+`gate:ueransim-missing` and `gate:ueransim-deps` are **needs a human**: an absent
+release is a fact about the scenario, not a fault, and restarting a StatefulSet
+that does not exist cannot change it. Only the ready and session verdicts reach
+`fix-sim`, which restarts the statefulset whose pods are unready (or the UE one
+whose UEs have no session) — re-derived from live state, so a healthy member of
+the fleet is never bounced alongside a broken one.
+
+The namespace needs the same Role the `ran` namespace gets; `runner render`
+already emits it for every gNB namespace, simulated ones included.
+
+The step pods mount `/scripts` from the `ka6g-ops-scripts` **ConfigMap**, so the
+script only exists inside the loop after `ops/argo/install.sh` has refreshed it —
+the image needs rebuilding only if a new *tool* is required (`jq` is already in
+it, and `verify-ueransim.sh` needs nothing else).
 
 ## Going live
 

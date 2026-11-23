@@ -52,16 +52,18 @@ spec:
   # collect the step pods (podGC) and write the status before the next tick.
   #
   # WHAT THIS COSTS — read this before raising it again. The waits below are
-  # bounded by retryStrategy budgets that SUM to roughly 42 min:
-  #   settle-ric 8m + settle-gnb 8m + settle-influx 4m + settle-xapp 4m
-  #   + settle-ccc 4m + assert-healthy ~11m.
-  # A 9-minute ceiling therefore cuts a run off mid-gate rather than letting it
-  # finish its retries: it ends as Failed with "activeDeadlineSeconds" in the
-  # message, and the steps after the slow one never run. That is the deliberate
-  # trade — one failed sample every 10 minutes is easier to read than one
-  # hour-long run every hour whose retries eventually succeed. If a gate needs
-  # longer than this on a HEALTHY testbed, reduce the per-node budgets (their
-  # sum is the real budget) rather than raising this ceiling.
+  # bounded by retryStrategy budgets that add up to roughly 42 min if every arm
+  # ran to its limit (settle-ric 8m + settle-gnb 8m + settle-influx 4m +
+  # settle-xapp 4m + settle-ccc 4m + assert-healthy ~11m). They no longer ADD to
+  # the wall clock: the independent layers run in one parallel group, so a run
+  # can only exceed this ceiling if the SLOWEST branch does. A 9-minute ceiling
+  # therefore cuts a run off mid-gate rather than letting it finish its retries:
+  # it ends as Failed with "activeDeadlineSeconds" in the message, and the steps
+  # after the slow one never run. That is the deliberate trade — one failed
+  # sample every 10 minutes is easier to read than one hour-long run every hour
+  # whose retries eventually succeed. If a gate needs longer than this on a
+  # HEALTHY testbed, reduce the per-node budgets (the longest branch is the real
+  # budget) rather than raising this ceiling.
   #
   # This copy covers MANUALLY submitted Workflows (README step 3). Cron-created
   # ones take the same value from cronworkflow-reconcile.yaml, and that
@@ -137,6 +139,23 @@ spec:
       # --------------------------------------------------------------------
       - name: noriGate
         value: "false"
+      # --------------------------------------------------------------------
+      # simGate / sims — the SIMULATED RAN (UERANSIM gNBs + UEs).
+      #
+      # simGate is true only when the scenario deploys at least one
+      # `kind: ueransim` gNB, and `sims` is the fleet it must check:
+      #
+      #   [{"ns":"sim","release":"ueransim-core1","gnbs":["sim-1"],"ues":10}]
+      #
+      # Both are rendered from testbed.yaml by `python -m runner render`, so a
+      # scenario without a simulator never runs the gate and never sees a
+      # permanent red row for one, and a scenario with one is checked against
+      # the exact fleet it asked for (no label discovery).
+      # --------------------------------------------------------------------
+      - name: simGate
+        value: "false"
+      - name: sims
+        value: "[]"
       # ---------------------------------------------------------------------
       # cccGate — controls whether the CCC (E2SM-CCC) slicing steps run.
       #
@@ -185,36 +204,52 @@ spec:
     #
     # The layers are split by MULTIPLICITY, because that is what varies per site:
     #
-    #   RIC, InfluxDB, the KPM xApp and CCC are SINGLETONS -> checked once.
+    #   RIC, InfluxDB, the KPM xApp, CCC and NORI are SINGLETONS -> checked once.
     #   core, gNB and the transport path between them are PER STACK.
+    #   the simulated RAN (UERANSIM) is ONE FLEET -> checked once.
     #
-    # `stacks` is a JSON array of {id, nsCore, nsRan} rendered from testbed.yaml
-    # by `python -m runner render` (runner/render/argo.py).  The fan-out is a
-    # `steps` loop rather than a `dag`, so stacks are processed SEQUENTIALLY:
-    # two stacks never remediate the shared layers at the same time, and the
-    # per-resource restart budget is never raced.
+    # WALL-CLOCK TIME is dominated by the STEP PODS (each pays 40-90 s of
+    # scheduling and start-up before its script — a few seconds of work — runs),
+    # not by the checks themselves. Chaining independent layers therefore made
+    # the pass as long as the SUM of every pod, ~5-7 minutes. Steps listed in ONE
+    # `- -` group run in PARALLEL, so the independent layers share that latency:
     #
-    # Order (inherited unchanged from the previous linear chain):
-    #   RIC -> [core -> gNB -> transport]xN -> InfluxDB -> xApp -> CCC -> assert xN
+    #   group 1 (parallel):  ric | stacks | influx | xapp | ccc | nori | sim
+    #   group 2 (parallel):  assert xN
     #
-    #   * RIC first: a broken RIC is what makes the gNB's E2 look fine while the
-    #     node is invisible to the xApp. verify-gnb.sh escalates to the RIC when
-    #     the RIC is the broken party, so a gNB is never bounced for a RIC fault.
-    #   * InfluxDB before the xApp: it is the KPM xApp's write target, and a
-    #     wedged storage engine makes every write fail while the whole
-    #     indication path stays green (live, 2026-10-24).
-    #   * CCC last: it is downstream of KPM and answers `skipped` while that is
-    #     unhealthy, so the first failing gate still names the layer to fix.
+    # The critical path is now the longest branch (the per-stack chain), and
+    # adding a layer (NORI, the simulator) costs nothing in wall-clock time.
     #
-    # With one stack this is exactly the previous behaviour.
+    # WHAT PARALLELISM COSTS — the reason this is a decision and not a default:
+    #
+    #   * Attribution. The layers used to run in dependency order so the FIRST
+    #     verdict named the layer to fix. Now they report simultaneously, so
+    #     blame is read from the final `assert-healthy` summary (which keeps the
+    #     ordered script list) rather than from whichever step happened to run
+    #     first. CCC's dependency on KPM is still enforced inside
+    #     verify-ccc-xapp.sh (it answers `skipped`), and the simulator does not
+    #     depend on the RIC at all.
+    #   * Remediation. Two branches can now restart their own targets at the
+    #     same moment. They are different objects, and the only target two arms
+    #     share is the OCUDU gNB (gate:e2term / gate:core-n2) — in that case one
+    #     `rollout restart` is a no-op on the other's annotation. The cooldown
+    #     and the per-target attempt budget are unchanged and still bound it.
+    #
+    # Everything that used to gate `assert` still does: a step whose script
+    # decides "not healthy" ends its own chain (the settle steps set
+    # `continueOn: failed`), and the assert group runs afterwards regardless.
     # -----------------------------------------------------------------------
     - name: reconcile-all
       steps:
+        # --- everything independent, at once -----------------------------
         - - name: ric
             template: chain-ric
 
-        # One iteration per gNB/core stack, sequentially.
-        - - name: stack
+          # One iteration per gNB/core stack. The items of a withParam step run
+          # in parallel with each other AND with the other steps in this group;
+          # the per-stack chain itself stays sequential (the core is checked
+          # before the gNB that attaches to it).
+          - name: stack
             template: reconcile-stack
             withParam: "{{workflow.parameters.stacks}}"
             arguments:
@@ -224,25 +259,39 @@ spec:
                 - name: nsRan
                   value: "{{item.nsRan}}"
 
-        # The simulated radio, when the scenario has one. Checked after the
-        # real stack for the same reason the gates are ordered: the first
-        # non-healthy layer is the one to act on, and a missing NORI is easier
-        # to read once core/gNB are known to be fine.
-        - - name: nori
+          # The simulated radio (ns-3), when the scenario has one.
+          - name: nori
             template: chain-nori
             when: "{{workflow.parameters.noriGate}} == true"
 
-        - - name: influx
+          # The simulated RAN (UERANSIM gNBs + UEs), when the scenario has one.
+          - name: sim
+            template: chain-sim
+            when: "{{workflow.parameters.simGate}} == true"
+
+          - name: influx
             template: chain-influx
 
-        - - name: xapp
+          - name: xapp
             template: chain-xapp
 
-        - - name: ccc
+          - name: ccc
             template: chain-ccc
+            # Guarded at the ENTRY point, not only inside the chain.  The steps
+            # of `chain-ccc` already test `cccGate`, but Argo resolves every
+            # {{steps.check-ccc...}} reference in a `when` BEFORE evaluating it,
+            # so with the gate off (a KPM-only scenario) `check-ccc` is skipped,
+            # its output parameters do not exist, and `fix-ccc` fails with
+            #   failed to resolve references: unable to substitute
+            #     {{steps.check-ccc.outputs.parameters.verdict}}
+            # — turning the whole pass red.  Skipping the chain here means the
+            # inner references are never reached.  `nori` and `sim` are guarded
+            # the same way; this one was the omission.
+            when: "{{workflow.parameters.cccGate}} == true"
 
         # The decider runs once PER STACK, so one stack failing can never be
-        # masked by another stack passing.
+        # masked by another stack passing. It re-checks every layer in a fixed
+        # order, which is what makes the parallel verdicts above readable.
         - - name: assert
             template: assert-stack
             withParam: "{{workflow.parameters.stacks}}"
@@ -313,6 +362,10 @@ spec:
             default: "core"
           - name: nsRan
             default: "ran"
+          # The simulated fleet. Only verify-ueransim.sh reads it; every other
+          # script ignores the variable, which is why the default is empty.
+          - name: sims
+            default: "[]"
       outputs:
         parameters:
           - name: verdict
@@ -341,6 +394,8 @@ spec:
             value: "{{inputs.parameters.nsCore}}"
           - name: NS_RAN
             value: "{{inputs.parameters.nsRan}}"
+          - name: SIM_RELEASES
+            value: "{{inputs.parameters.sims}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -371,6 +426,8 @@ spec:
             default: "core"
           - name: nsRan
             default: "ran"
+          - name: sims
+            default: "[]"
       # backoff.maxDuration is a TOTAL deadline for the whole retry node, NOT a
       # per-retry cap — see the CRD description: "the maximum amount of time
       # allowed for a workflow in the backoff strategy". At the old
@@ -402,6 +459,8 @@ spec:
             value: "{{inputs.parameters.nsCore}}"
           - name: NS_RAN
             value: "{{inputs.parameters.nsRan}}"
+          - name: SIM_RELEASES
+            value: "{{inputs.parameters.sims}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -428,6 +487,8 @@ spec:
             default: "core"
           - name: nsRan
             default: "ran"
+          - name: sims
+            default: "[]"
       retryStrategy:
         limit: "6"
         retryPolicy: Always
@@ -446,6 +507,8 @@ spec:
             value: "{{inputs.parameters.nsCore}}"
           - name: NS_RAN
             value: "{{inputs.parameters.nsRan}}"
+          - name: SIM_RELEASES
+            value: "{{inputs.parameters.sims}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -473,6 +536,8 @@ spec:
             default: "core"
           - name: nsRan
             default: "ran"
+          - name: sims
+            default: "[]"
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]
@@ -495,6 +560,8 @@ spec:
             value: "{{inputs.parameters.nsCore}}"
           - name: NS_RAN
             value: "{{inputs.parameters.nsRan}}"
+          - name: SIM_RELEASES
+            value: "{{inputs.parameters.sims}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -519,6 +586,8 @@ spec:
             default: "core"
           - name: nsRan
             default: "ran"
+          - name: sims
+            default: "[]"
       outputs:
         parameters:
           - name: summary
@@ -550,6 +619,12 @@ spec:
             # E2Term is a secondary symptom of a RIC that is not there.
             if [ "{{workflow.parameters.noriGate}}" = "true" ]; then
               scripts="$scripts verify-nori.sh"
+            fi
+            # The UERANSIM fleet is independent of the RIC (no E2) and of the
+            # NS-3 simulator, so it sits next to them: a wrong IMSI block or an
+            # unprovisioned subscriber range shows up here and nowhere else.
+            if [ "{{workflow.parameters.simGate}}" = "true" ]; then
+              scripts="$scripts verify-ueransim.sh"
             fi
             # CCC after the KPM xApp: it defers to that gate, so the first
             # non-healthy line in the summary names the layer to fix.
@@ -610,6 +685,8 @@ spec:
             value: "{{inputs.parameters.nsCore}}"
           - name: NS_RAN
             value: "{{inputs.parameters.nsRan}}"
+          - name: SIM_RELEASES
+            value: "{{inputs.parameters.sims}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -738,6 +815,7 @@ spec:
               parameters:
                 - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+                - {name: sims, value: "{{workflow.parameters.sims}}"}
 
     # -----------------------------------------------------------------------
     # chain-nori — the ns-3 simulator (NORI), an OPTIONAL radio.  SINGLETON.
@@ -779,6 +857,50 @@ spec:
             arguments:
               parameters:
                 - {name: script, value: verify-nori.sh}
+
+    # -----------------------------------------------------------------------
+    # chain-sim — the SIMULATED RAN (UERANSIM gNBs + UEs).  ONE FLEET.
+    #
+    # Not a radio, not an xApp: the simulator's gNB StatefulSets and UE
+    # StatefulSets are separate objects, so `verify-ueransim.sh` judges them
+    # against the fleet `sims` names (rendered from testbed.yaml).  The verdicts
+    # a restart can change are:
+    #
+    #   gate:ueransim-pod   a gNB/UE StatefulSet is not ready
+    #   gate:ueransim-ues   ready, but no UE holds a PDU session (uesimtun*)
+    #
+    # `missing` and `deps` are NOT actioned: one needs `apply`, the other is an
+    # RBAC problem in the step pod, and a restart changes neither.
+    #
+    # The settle uses the full `wait` budget: UE StatefulSets are OrderedReady,
+    # so a fleet of several gNBs recreates its pods serially, and each pod then
+    # has to register and establish a session.
+    # -----------------------------------------------------------------------
+    - name: chain-sim
+      steps:
+        - - name: check-sim
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-ueransim.sh}
+                - {name: sims, value: "{{workflow.parameters.sims}}"}
+
+        - - name: fix-sim
+            template: remediate
+            when: "'{{steps.check-sim.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'gate:ueransim-missing' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'gate:ueransim-deps'"
+            arguments:
+              parameters:
+                - {name: sims, value: "{{workflow.parameters.sims}}"}
+
+        - - name: settle-sim
+            template: wait
+            when: "'{{steps.check-sim.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'gate:ueransim-missing' && '{{steps.check-sim.outputs.parameters.verdict}}' != 'gate:ueransim-deps'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-ueransim.sh}
+                - {name: sims, value: "{{workflow.parameters.sims}}"}
 
     # -----------------------------------------------------------------------
     # chain-influx — InfluxDB is the KPM xApp's write target.  SINGLETON.
