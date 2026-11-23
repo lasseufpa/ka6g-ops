@@ -175,6 +175,44 @@ XAPP_SUB_FAILURE_THRESHOLD="${XAPP_SUB_FAILURE_THRESHOLD:-3}"
 # subscription failures are still judged on their own 5m window.
 XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-10m}"
 
+# How long a freshly started xApp must live before its health is JUDGED.
+#
+# The first XAPP_HEALTH line appears only after one flush interval (60 s), and
+# the worst gap measured between OK records is 240 s, so a pod that is a few
+# seconds old has no record to find — and "no record in a 10-minute window" is
+# then a statement about the pod's AGE, not its health. Observed live: a
+# restart-free KPM xApp reported gate:xapp-health 61 s after it started and was
+# healthy two minutes later.
+#
+# Under an acting loop that matters twice over: the verdict restarts the xApp,
+# because remediate.sh rolls the Deployment, which resets the very clock the
+# verdict was measuring. The loop is bounded (300 s cooldown per target, 3
+# restarts per hour, then "needs a human"), so it cannot spin forever — but it
+# would restart a healthy xApp once per pass until the budget runs out.
+#
+# So below this age verify-xapp.sh answers `skipped` instead: the check does not
+# apply yet. `assert-healthy` tolerates that verdict, and remediate.sh never
+# acts on it. A dead process is still caught immediately (the init-failure check
+# runs first), and a real fault is judged normally once the pod is older.
+# 180 s = three flush periods. Set to 0 to always judge.
+XAPP_HEALTH_MIN_AGE="${XAPP_HEALTH_MIN_AGE:-180s}"
+
+# xapp_too_young <started-at-rfc3339> <min-age> — true when the pod is younger
+# than <min-age>, i.e. when its health must NOT be judged yet.
+#
+# Separated from verify-xapp.sh so the decision can be tested without a cluster:
+# the interesting cases are a timestamp in the future or unparseable (never
+# "too young" — a broken clock must not mask a real fault), a zero threshold
+# (always judge), and the boundary itself.
+xapp_too_young() {
+    local started="$1" min_age age
+    min_age=$(duration_seconds "$2") || return 1
+    [ "${min_age:-0}" -gt 0 ] || return 1
+    [ -n "$started" ] || return 1
+    age=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || echo 0) ))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$min_age" ]
+}
+
 # ---------------------------------------------------------------------------
 # InfluxDB — the KPM xApp's write target, and therefore a REAL dependency of
 # the xApp gate.

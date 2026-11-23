@@ -5,8 +5,14 @@
 # subscribed looks identical at every other layer: all pods Ready, no metrics
 # in InfluxDB. This gate is the only place that shows it.
 #
-# Verdict: healthy | gate:deps | gate:xapp-sub | gate:xapp-health
+# Verdict: healthy | skipped | gate:deps | gate:xapp-sub | gate:xapp-health
 #          gate:xapp-influx | unknown
+#
+# `skipped` means "this check does not apply yet": the xApp has existed for less
+# than XAPP_HEALTH_MIN_AGE, so it cannot have flushed a health record and an
+# empty window would be measuring its age rather than its health. It is checked
+# only after the init-failure and subscription checks, so neither of those is
+# masked by a young pod.
 #
 # gate:xapp-influx is deliberately NOT "the xApp is broken": the indication
 # path progressed (received -> decoded -> records -> values) but the points did
@@ -140,6 +146,26 @@ xapp_gate() {
     else
         log "no xApp subscription failures in the last ${XAPP_SUB_FAILURE_WINDOW}"
     fi
+
+    # --- is the xApp old enough to be judged on a health record? -------------
+    #
+    # Deliberately AFTER the init-failure and subscription checks: those are
+    # immediate evidence and must not be masked by a young pod. Everything below
+    # reads the health summaries, which an xApp can only have produced after at
+    # least one 60 s flush.
+    local started
+    # The pod, not the container: remediate.sh restarts the Deployment, which
+    # rolls a new pod, so the pod's startTime is the clock that was reset.
+    started=$(kubectl -n "$NS_RICXAPP" get pod "$pod" \
+        -o jsonpath='{.status.startTime}' 2>/dev/null)
+    if xapp_too_young "$started" "$XAPP_HEALTH_MIN_AGE"; then
+        log_warn "xApp ${pod} started at ${started}, younger than ${XAPP_HEALTH_MIN_AGE}:"
+        log_warn "  it cannot have flushed a health record yet, so its health is not judged"
+        log_warn "  from an empty window. The pod and subscription checks above already passed."
+        echo "$V_SKIPPED"
+        return
+    fi
+    probe "xApp ${pod} started at ${started} (>= ${XAPP_HEALTH_MIN_AGE}): judging its health"
 
     if ! health_output=$(kubectl -n "$NS_RICXAPP" logs "$pod" --since="$XAPP_HEALTH_WINDOW" 2>/dev/null); then
         log_err "cannot read recent xApp health summaries from $pod"

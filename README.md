@@ -173,6 +173,10 @@ gate:xapp-sub    # an xApp subscription target repeatedly fails
 gate:xapp-health # an E2 function has no recent successful indication/metric writes
 gate:xapp-influx # indications decode, but the points do not land in InfluxDB
                  # (a DEPENDENCY verdict: the DB owns the write path)
+skipped          # (xApp gate) the xApp is younger than XAPP_HEALTH_MIN_AGE, so it
+                 # cannot have flushed a health record yet. Never acted on: the
+                 # alternative is blaming — and restarting — a pod for its age.
+                 # Set XAPP_HEALTH_MIN_AGE=0 to always judge.
 gate:influx-deps  # the InfluxDB StatefulSet is not ready — never auto-remediated
 gate:influx-write # the storage engine is aborting/stalling writes (timeouts)
 gate:ccc-deps       # the CCC xApp pod is not running — never auto-remediated
@@ -956,6 +960,7 @@ human (no automated action for that gate, or the budget is spent).
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
 | `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
 | `gate:xapp-sub`, `gate:xapp-health` | restart the xApp | Leaf. |
+| `skipped` (young xApp) | **never** | The pod is younger than `XAPP_HEALTH_MIN_AGE`; an empty health window measures its age, not its health. Restarting it would reset the very clock being measured, so an acting loop could restart a healthy xApp once per pass until its budget ran out. |
 | `gate:ccc`, `gate:ccc-control` | restart the CCC xApp | Leaf. The only CCC verdicts the workflow lets reach `fix-ccc`/`settle-ccc`. |
 | `gate:ccc-ack`, `gate:ccc-failure`, `gate:ccc-discovery`, `gate:ccc-deps` | **never** (no fix/settle step runs) | Report-only: the request left the xApp, or the pod/function is not deployed. A restart cannot change the answer, so the settle loop would only burn 4 minutes and leave a red step. |
 | `gate:influx-write` | restart `database/influxdb2` | The storage engine owns the wedged write path; replaying the WAL clears it. |
