@@ -307,6 +307,46 @@ subjects:
     name: ka6g-ops
     namespace: argo
 ---
+# --- nonrtric: PMS and the rAppManager ------------------------------------
+#
+# The rApp is deployed by ONAP ACM from a chart the rAppManager primes, so the
+# gate needs three things here: `pods/log` for the A1-loop evidence (the rApp
+# logs one line per policy PUT), the rAppManager/PMS StatefulSets for the
+# readiness check, and `patch` on deployments so `remediate.sh` can restart the
+# ACM-created Deployment for gate:rapp-pod. Without this block the gate answers
+# `unknown` inside Argo while passing by hand as cluster-admin — the same silent
+# downgrade that hid the gNB/core Roles before 2026-09-18.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ka6g-ops
+  namespace: nonrtric
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ka6g-ops
+  namespace: nonrtric
+  labels:
+    app.kubernetes.io/part-of: ka6g-testbed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ka6g-ops
+subjects:
+  - kind: ServiceAccount
+    name: ka6g-ops
+    namespace: argo
+---
 # A STABLE, retrievable token for logging into the web UI.
 #
 # The UI runs with `authModes: [client]` (see argo/values.yaml), so it needs a

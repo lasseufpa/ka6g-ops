@@ -181,6 +181,21 @@ spec:
       - name: cccGate
         value: "true"
       # ---------------------------------------------------------------------
+      # rappGate — controls whether the rApp / Non-Rt RIC steps run.
+      #
+      # The rApp is not a Helm release this repository deploys: a CSAR is
+      # handed to the Non-Rt RIC rAppManager, which primes it and has ONAP ACM
+      # deploy its chart. Only the scenario that lists one in `rapps` has that
+      # stack, so the gate is rendered from it (runner/render/argo.py) — a
+      # testbed without an rApp must not carry a permanent red row.
+      #
+      # What it adds that nothing else covers: the A1 path in the OUTBOUND
+      # direction (rApp -> PMS -> RIC). verify-ric/verify-xapp prove the near-RT
+      # side; nothing proved that a policy is ever published to it.
+      # ---------------------------------------------------------------------
+      - name: rappGate
+        value: "false"
+      # ---------------------------------------------------------------------
       # stacks — the gNB/core stacks the loop iterates over.
       #
       # A JSON array of {id, nsCore, nsRan}. It is GENERATED: `python -m runner
@@ -288,6 +303,14 @@ spec:
             # inner references are never reached.  `nori` and `sim` are guarded
             # the same way; this one was the omission.
             when: "{{workflow.parameters.cccGate}} == true"
+
+          # The rApp (Non-Rt RIC side), when the scenario deploys one. Guarded
+          # at the ENTRY point for the same reason as ccc: Argo resolves the
+          # chain's `{{steps.check-rapp...}}` references before evaluating any
+          # `when`, so skipping only the inner steps would fail the pass.
+          - name: rapp
+            template: chain-rapp
+            when: "{{workflow.parameters.rappGate}} == true"
 
         # The decider runs once PER STACK, so one stack failing can never be
         # masked by another stack passing. It re-checks every layer in a fixed
@@ -630,6 +653,12 @@ spec:
             # non-healthy line in the summary names the layer to fix.
             if [ "{{workflow.parameters.cccGate}}" = "true" ]; then
               scripts="$scripts verify-ccc-xapp.sh"
+            fi
+            # The rApp publishes the A1 policy the CCC xApp consumes, so it is
+            # asserted after both xApps: the first non-healthy line then names
+            # the consumer, not the publisher, when both are unhappy.
+            if [ "{{workflow.parameters.rappGate}}" = "true" ]; then
+              scripts="$scripts verify-rapp.sh"
             fi
             scripts="$scripts verify-mininet.sh"
             while true; do
@@ -1000,4 +1029,44 @@ spec:
             arguments:
               parameters:
                 - {name: script, value: verify-ccc-xapp.sh}
+
+    # -----------------------------------------------------------------------
+    # chain-rapp — an rApp, on the Non-Rt RIC side.  SINGLETON.
+    #
+    # A different owner from every other layer here: the work is done by ONAP
+    # ACM (which creates the Deployment) and the A1 policy management service
+    # (which accepts or rejects the policy).  verify-rapp.sh judges them in that
+    # order, and only ONE of its verdicts is actionable from this loop:
+    #
+    #   gate:rapp-pod     the Deployment is not available -> restart it
+    #   gate:rapp-a1      the A1 PUTs are rejected -> the PMS/ACM owns that
+    #                     state; the rApp re-sends every 10 s by itself, so a
+    #                     restart would only reset its own clock
+    #   gate:rapp-deps / gate:rappmanager -> the Non-Rt RIC is a prerequisite
+    #
+    # So fix/settle run for gate:rapp-pod only.  Running a 4-minute settle for
+    # the report-only verdicts is the same mistake the CCC chain made (a red
+    # step on every pass while assert-healthy passed moments later).
+    # -----------------------------------------------------------------------
+    - name: chain-rapp
+      steps:
+        - - name: check-rapp
+            template: gate
+            when: "{{workflow.parameters.rappGate}} == true"
+            arguments:
+              parameters:
+                - {name: script, value: verify-rapp.sh}
+
+        - - name: fix-rapp
+            template: remediate
+            when: "{{workflow.parameters.rappGate}} == true && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rapp-a1' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rapp-deps' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rappmanager' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'unknown'"
+
+        - - name: settle-rapp
+            template: wait-short
+            when: "{{workflow.parameters.rappGate}} == true && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rapp-a1' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rapp-deps' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'gate:rappmanager' && '{{steps.check-rapp.outputs.parameters.verdict}}' != 'unknown'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-rapp.sh}
 

@@ -79,6 +79,22 @@ is no periodic send, so the gate accepts a healthy KPM→CCC data path with no
 control action as `healthy` — and when it can see neither activity nor a
 lifecycle marker, it answers `unknown` instead of guessing.
 
+`verify-rapp.sh` covers the rApp, which is the only component here that this
+repository does not deploy: a CSAR is handed to the Non-Rt RIC **rAppManager**,
+which primes it and has ONAP ACM deploy its chart into `nonrtric`. So the gate
+has three layers — the rAppManager and PMS ready (`gate:rapp-deps` /
+`gate:rappmanager`), the ACM-created Deployment available (`gate:rapp-pod`), and
+the rApp's own A1 loop succeeding (`gate:rapp-a1`). The last one is the point:
+every pod can be Ready, the package PRIMED and the Deployment serving while not
+a single policy ever reaches the RIC, and nothing else in the loop looks at the
+outbound A1 direction at all. The evidence is the rApp's own log — one
+`Updated policy <id> threshold now: <n>` per 10 s iteration, read over a bounded
+and time-limited window; a pod younger than `RAPP_POLICY_MIN_AGE` answers
+`skipped`, so an empty window cannot be mistaken for a stalled loop. Only
+`gate:rapp-pod` is actionable: `remediate.sh` restarts the Deployment (the ACM
+creates it but does not reconcile it), while a rejected PUT is the PMS's state
+and stays report-only, like `gate:ccc-ack`.
+
 ### An ACK that goes to another xApp is not a CCC fault
 
 `rtmgr` adds a `RIC_CONTROL_ACK`/`RIC_CONTROL_FAILURE` route (12041/12042) for
@@ -132,6 +148,7 @@ ops/
 │   ├── verify-influx.sh            # gate: InfluxDB write path (the xApp's target)
 │   ├── verify-xapp.sh              # gate: xApp process + E2 subscription
 │   ├── verify-ccc-xapp.sh          # gates: E2SM-CCC control send + acknowledgement
+│   ├── verify-rapp.sh              # gates: rApp deployed + A1 loop updating policies
 │   ├── verify-all.sh               # run every gate locally, print a summary
 │   ├── gate-matrix.sh              # every gate as one diffable line (host vs pod)
 │   ├── preflight.sh                # can this stack actually apply actions? (read-only)

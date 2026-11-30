@@ -63,6 +63,11 @@ RUNS=(
     #   SIM_RELEASES='[{"ns":"sim","release":"ueransim-core1","gnbs":[{"id":"sim-1","ues":10}]}]' \
     #     ./gate-matrix.sh
     "verify-ueransim.sh|"
+    # The rApp is scenario-dependent too: it is a CSAR the Non-Rt RIC deploys,
+    # so a testbed without one answers `gate:rapp-deps`. Set RAPP_GATE=1 when the
+    # scenario has one; the gate's own configuration (NS_NONRTRIC, RAPP_DEPLOYS)
+    # defaults in lib.sh.
+    "verify-rapp.sh|"
 )
 
 tmp=$(mktemp -d)

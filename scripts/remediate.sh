@@ -489,6 +489,29 @@ remediate() {
                 "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
+        # --- rApp / Non-Rt RIC ------------------------------------------------
+        # The Deployment is created by ONAP ACM from the rApp chart, so a
+        # pod-level restart is safe and is what clears a wedged container. The
+        # Non-Rt RIC itself (rAppManager, PMS) belongs to another stack and is
+        # never restarted by this loop.
+        gate:rapp-pod)
+            log "gate '$1': the ACM-created Deployment is the object to restart"
+            run "$NS_NONRTRIC:deploy:$RAPP_DEPLOY_FIRST"
+            ;;
+        # A rejected PUT is not fixed by restarting the rApp: the PMS/ACM side
+        # owns that state, and the rApp re-sends on its own timer anyway.
+        gate:rapp-a1)
+            log_err "gate:rapp-a1: the rApp runs but its A1 updates are failing."
+            log_err "  Check the policy type and the RIC registration:"
+            log_err "    kubectl -n $NS_NONRTRIC logs deploy/$RAPP_DEPLOY_FIRST --tail=50"
+            log_err "    kubectl -n $NS_NONRTRIC logs $RAPP_PMS_STS-0 --tail=50"
+            log_err "  Report-only: no restart (the rApp retries every 10 s)."
+            ;;
+        gate:rapp-deps|gate:rappmanager)
+            log_err "gate '$1': the Non-Rt RIC is a prerequisite this loop does not own."
+            log_err "  It is installed by the Non-Rt RIC install, not by the runner."
+            ;;
+
         # --- transport network (Mininet + ONOS) ------------------------------
         #
         # Every one of these is report-only, deliberately. The Mininet topology

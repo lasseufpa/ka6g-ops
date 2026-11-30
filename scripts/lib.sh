@@ -33,6 +33,9 @@ NS_CORE="${NS_CORE:-core}"                 # 5G core (open5gs)
 NS_TP="${NS_TP:-tp-net}"                   # emulated transport (mininet + ONOS)
 NS_RICPLT="${NS_RICPLT:-ricplt}"           # near-RT RIC platform
 NS_RICXAPP="${NS_RICXAPP:-ricxapp}"        # RIC xApps
+# The Non-Rt RIC: PMS (A1 policy management) and the rAppManager that deploys
+# rApps through ONAP ACM. Both are installed by `infra`, not by this loop.
+NS_NONRTRIC="${NS_NONRTRIC:-nonrtric}"
 
 GNB_DEPLOY="${GNB_DEPLOY:-ocudu-gnb}"      # ran
 CORE_AMF="${CORE_AMF:-open5gs-amf}"        # core
@@ -174,7 +177,6 @@ XAPP_SUB_FAILURE_THRESHOLD="${XAPP_SUB_FAILURE_THRESHOLD:-3}"
 # period. A dead pod is still caught immediately by the pod check, and repeated
 # subscription failures are still judged on their own 5m window.
 XAPP_HEALTH_WINDOW="${XAPP_HEALTH_WINDOW:-10m}"
-
 # How long a freshly started xApp must live before its health is JUDGED.
 #
 # The first XAPP_HEALTH line appears only after one flush interval (60 s), and
@@ -211,6 +213,14 @@ xapp_too_young() {
     [ -n "$started" ] || return 1
     age=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || echo 0) ))
     [ "$age" -ge 0 ] && [ "$age" -lt "$min_age" ]
+}
+
+# younger_than <startTime> <duration> — the same rule, named for the general case
+# now that more than one component needs it (the rApp gate judges an A1 loop the
+# same way the xApp gate judges a health record: an empty window on a pod that
+# just started measures its age, not its health).
+younger_than() {
+    xapp_too_young "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -257,6 +267,46 @@ XAPP_INFLUX_ERROR_THRESHOLD="${XAPP_INFLUX_ERROR_THRESHOLD:-2}"
 # without bound afterwards, so this is a bounded head read, never a tail.
 XAPP_INIT_LOG_BYTES="${XAPP_INIT_LOG_BYTES:-65536}"
 
+# ---------------------------------------------------------------------------
+# rApp (Non-Rt RIC side). The rApp is NOT a Helm release this repository
+# deploys: a TOSCA CSAR is handed to the rAppManager, which primes it and has
+# ONAP ACM deploy its chart. So "is it healthy" has three layers:
+#
+#   1. the Non-Rt RIC that deploys and feeds it  (rAppManager + PMS)
+#   2. the Deployment the ACM created            (named after the rApp release)
+#   3. the A1 control loop inside it             (a PUT to PMS every 10 s)
+#
+# Layer 3 is the one that matters and the only one nothing else looks at: all
+# pods Ready + a CSAR uploaded looks identical whether or not a single policy
+# ever reached the RIC.
+# ---------------------------------------------------------------------------
+# StatefulSet names, not Service names: the rAppManager Service is `rappmanager`
+# on this cluster and `rappmanager-exposed` in the upstream examples, so a gate
+# must not depend on that spelling.
+RAPP_MANAGER_STS="${RAPP_MANAGER_STS:-rappmanager}"
+RAPP_PMS_STS="${RAPP_PMS_STS:-policymanagementservice}"
+# The Deployment(s) the ACM creates — one per deployed rApp, space separated.
+RAPP_DEPLOYS="${RAPP_DEPLOYS:-slicing-rapp}"
+# shellcheck disable=SC2034
+RAPP_DEPLOY_FIRST="${RAPP_DEPLOY_FIRST:-${RAPP_DEPLOYS%% *}}"
+# The loop PUTs once per iteration, so a 3-minute window holds ~18 samples.
+# Judging on one sample would flap with a single rejected PUT.
+RAPP_POLICY_WINDOW="${RAPP_POLICY_WINDOW:-3m}"
+RAPP_POLICY_MIN_OK="${RAPP_POLICY_MIN_OK:-1}"
+# Repeated PMS errors inside the window are actionable even if some succeeded
+# (the rApp retries every 10 s, so a healthy one produces none at all).
+RAPP_POLICY_ERROR_THRESHOLD="${RAPP_POLICY_ERROR_THRESHOLD:-3}"
+# A pod younger than this cannot have produced a sample yet: an empty window
+# would measure its age. Same rule, and the same reason, as the xApp gate.
+RAPP_POLICY_MIN_AGE="${RAPP_POLICY_MIN_AGE:-180s}"
+# The rApp log grows without bound (one line per iteration), so the read is
+# bounded as well as time-limited.
+RAPP_LOG_BYTES="${RAPP_LOG_BYTES:-262144}"
+# The rApp's own success/failure lines (src/policy_manager.py). A failure is
+# either the PUT being rejected or the startup checks that stop the loop.
+RAPP_POLICY_OK_REGEX="${RAPP_POLICY_OK_REGEX:-Updated policy [0-9]+ threshold now:}"
+RAPP_POLICY_ERROR_REGEX="${RAPP_POLICY_ERROR_REGEX:-Error in connection to PMS|Failed to create or update the policy|No RICs returned by PMS|Unable to get }"
+
 # SDL key namespaces — VERIFIED on the live testbed (see README):
 #   {e2Manager},RAN:<inventoryName>   one key per E2 node the RIC has registered
 #   {submgr_e2SubsDb},<id>            one key per E2 subscription
@@ -298,6 +348,20 @@ V_GATE_INFLUX_WRITE="gate:influx-write"
 # is the one failing.
 # shellcheck disable=SC2034
 V_GATE_XAPP_INFLUX="gate:xapp-influx"
+
+# --- rApp / Non-Rt RIC ------------------------------------------------------
+# The Non-Rt RIC is missing or unreadable: nothing to judge, needs a human.
+# shellcheck disable=SC2034
+V_GATE_RAPP_DEPS="gate:rapp-deps"
+# The rAppManager itself is not ready — the rApp cannot be deployed without it.
+# shellcheck disable=SC2034
+V_GATE_RAPPMANAGER="gate:rappmanager"
+# The rApp's Deployment (created by the ACM) is absent or not available.
+# shellcheck disable=SC2034
+V_GATE_RAPP_POD="gate:rapp-pod"
+# The rApp runs but its A1 control loop is not succeeding (PMS rejects/refuses).
+# shellcheck disable=SC2034
+V_GATE_RAPP_A1="gate:rapp-a1"
 
 # Not a failure and not a pass: the check was not applicable. The Argo
 # assert-healthy step treats it as non-failing but prints it, so "we did not

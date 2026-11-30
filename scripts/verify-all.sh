@@ -10,6 +10,7 @@
 #   PROBE=1 ./verify-all.sh      # also dump raw API responses and log matches
 #   NORI_ENABLED=1 ./verify-all.sh   # include the optional ns-3 simulator
 #   SIM_GATE=1 SIM_RELEASES='[...]' ./verify-all.sh   # include the simulated RAN
+#   RAPP_GATE=1 ./verify-all.sh      # include the Non-Rt RIC rApp
 #
 # NORI is off by default here: it only exists when the scenario enables it, and
 # a permanent `gate:nori-missing` row on a testbed without a simulator is the
@@ -38,6 +39,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/verify-xapp.sh"
 # shellcheck source=verify-ccc-xapp.sh
 . "${SCRIPT_DIR}/verify-ccc-xapp.sh"
+# shellcheck source=verify-rapp.sh
+. "${SCRIPT_DIR}/verify-rapp.sh"
 
 rc=0
 declare -a NAMES=() RESULTS=()
@@ -89,6 +92,16 @@ record "xapp"        "$(xapp_gate)"
 # After xapp on purpose: CCC defers to the KPM gate, so the KPM line above is
 # the one to act on when both are unhappy.
 record "ccc"         "$(ccc_gate)"
+# The rApp sits on the other side of A1 from the xApps: it publishes the policy
+# that CCC consumes, so it is judged after them. Off unless the scenario deploys
+# one, mirroring `rappGate` in the WorkflowTemplate (a permanent row on a
+# testbed without an rApp is noise):
+#   RAPP_GATE=1 ./verify-all.sh
+if [ "${RAPP_GATE:-0}" = "1" ]; then
+    record "rapp"    "$(rapp_gate)"
+else
+    record "rapp"    "$V_SKIPPED"
+fi
 
 echo >&2
 echo "gate      verdict" >&2
