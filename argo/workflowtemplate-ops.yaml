@@ -211,6 +211,18 @@ spec:
       # ---------------------------------------------------------------------
       - name: stacks
         value: '[{"id":"gnb1","nsCore":"core","nsRan":"ran"}]'
+      # ---------------------------------------------------------------------
+      # gnbAssertions — the gNB functions the FINAL assertion re-checks.
+      #
+      # A flat JSON array of "<deploy>:<role>", generated together with the
+      # `gnbFunctions` of every stack entry: one element for a monolithic gNB,
+      # three for a CU/DU split. assert-healthy runs one
+      # verify-gnb-function.sh per element, so the summary shows the same rows
+      # the per-stack chain ran instead of a single "gnb" line that cannot say
+      # WHICH function is broken.
+      # ---------------------------------------------------------------------
+      - name: gnbAssertions
+        value: '[]'
 
   templates:
 
@@ -273,6 +285,11 @@ spec:
                   value: "{{item.nsCore}}"
                 - name: nsRan
                   value: "{{item.nsRan}}"
+                # The gNB functions this stack must gate: one for a monolithic
+                # gNB, three for a CU/DU split. Carried on the stack item so the
+                # chain never has to guess how many Deployments the radio has.
+                - name: gnbFunctions
+                  value: "{{item.gnbFunctions}}"
 
           # The simulated radio (ns-3), when the scenario has one.
           - name: nori
@@ -389,6 +406,11 @@ spec:
           # script ignores the variable, which is why the default is empty.
           - name: sims
             default: "[]"
+          # Which gNB function to judge, as "<deploy>:<role>". Only
+          # verify-gnb-function.sh reads it; every other gate ignores it, which
+          # is why the default is empty (the monolithic deployment).
+          - name: gnbFunction
+            default: ""
       outputs:
         parameters:
           - name: verdict
@@ -419,6 +441,8 @@ spec:
             value: "{{inputs.parameters.nsRan}}"
           - name: SIM_RELEASES
             value: "{{inputs.parameters.sims}}"
+          - name: GNB_FUNCTION
+            value: "{{inputs.parameters.gnbFunction}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -451,6 +475,9 @@ spec:
             default: "ran"
           - name: sims
             default: "[]"
+          # See the `gate` template: empty means the monolithic deployment.
+          - name: gnbFunction
+            default: ""
       # backoff.maxDuration is a TOTAL deadline for the whole retry node, NOT a
       # per-retry cap — see the CRD description: "the maximum amount of time
       # allowed for a workflow in the backoff strategy". At the old
@@ -484,6 +511,8 @@ spec:
             value: "{{inputs.parameters.nsRan}}"
           - name: SIM_RELEASES
             value: "{{inputs.parameters.sims}}"
+          - name: GNB_FUNCTION
+            value: "{{inputs.parameters.gnbFunction}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -561,12 +590,28 @@ spec:
             default: "ran"
           - name: sims
             default: "[]"
+          # Which gNB function to restart, as "<deploy>:<role>". It also SETS
+          # GNB_DEPLOY inside lib.sh, so the restart lands on that function and
+          # not on the monolithic release name.
+          - name: gnbFunction
+            default: ""
+          # The verdict to act on. Empty means `--auto` (re-derive from live
+          # state), which is what the singleton chains want. The per-function
+          # gNB chain passes the verdict its own check step just produced:
+          # re-deriving there would ask every other layer as well and could
+          # restart something that is not broken.
+          - name: verdict
+            default: ""
       container:
         image: "{{workflow.parameters.image}}"
         command: [/bin/bash, -c]
         args:
           - |
-            bash /scripts/remediate.sh --auto
+            if [ -n "$VERDICT" ]; then
+              bash /scripts/remediate.sh "$VERDICT"
+            else
+              bash /scripts/remediate.sh --auto
+            fi
             rc=$?
             case "$rc" in
               0) echo "remediation: done" ;;
@@ -585,6 +630,15 @@ spec:
             value: "{{inputs.parameters.nsRan}}"
           - name: SIM_RELEASES
             value: "{{inputs.parameters.sims}}"
+          - name: GNB_FUNCTION
+            value: "{{inputs.parameters.gnbFunction}}"
+          - name: VERDICT
+            value: "{{inputs.parameters.verdict}}"
+          # Which functions `--auto` must judge. A monolithic gNB is one, a CU/DU
+          # split is three; without this list `--auto` looks only for the
+          # monolithic release and reports "not deployed" on a split testbed.
+          - name: GNB_FUNCTIONS
+            value: "{{workflow.parameters.gnbAssertions}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
       volumes:
@@ -611,6 +665,13 @@ spec:
             default: "ran"
           - name: sims
             default: "[]"
+          # The gNB functions to re-check, as "<deploy>:<role>" items. One for a
+          # monolithic gNB, three for a CU/DU split.
+          - name: gnbAssertions
+            default: "[]"
+      # The per-gate verdicts AND the remediation detail survive here, on the
+      # Workflow object, because podGC deletes the pods: this output is the
+      # evidence. Dropping it makes a failed run undiagnosable after the fact.
       outputs:
         parameters:
           - name: summary
@@ -632,8 +693,17 @@ spec:
             : >/tmp/remediation-detail
             # InfluxDB BEFORE the xApp: it is the xApp's write target, and the
             # first non-healthy line must name the layer that owns the fault.
+            #
+            # The gNB rows are NOT a fixed script name: each function is judged
+            # separately, and an entry is written as "<script>@<deploy>:<role>"
+            # so the loop below can set GNB_FUNCTION for that one invocation.
+            # One row for a monolithic gNB, three for a CU/DU split.
             if [ "{{workflow.parameters.gnbGate}}" = "true" ]; then
-              scripts="verify-core.sh verify-gnb.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
+              gnb_rows=""
+              for f in $(printf '%s' '{{workflow.parameters.gnbAssertions}}' | tr -d '[]" ' | tr ',' '\n'); do
+                [ -n "$f" ] && gnb_rows="$gnb_rows verify-gnb-function.sh@$f"
+              done
+              scripts="verify-core.sh$gnb_rows verify-ric.sh verify-influx.sh verify-xapp.sh"
             else
               scripts="verify-core.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
             fi
@@ -664,27 +734,36 @@ spec:
             while true; do
               attempt=$((attempt + 1))
               rc=0
+              failing=""
               : >/out/summary
-              echo "final verification attempt ${attempt}/${max_attempts}" | tee -a /out/summary
+              echo "final verification attempt ${attempt}/${max_attempts} — checking:${scripts}" | tee -a /out/summary
               if [ -s /tmp/remediation-detail ]; then
                 echo "ordered remediation from the first failed final check:" | tee -a /out/summary
                 cat /tmp/remediation-detail | tee -a /out/summary
               fi
               if [ "{{workflow.parameters.gnbGate}}" != "true" ]; then
-                printf '%s\n' "note: gNB gate is disabled (gnbGate=false) — the gNB is not" \
-                  "      being asserted while the O1 adaptation is in progress" | tee -a /out/summary
+                printf '%s\n' "note: no real gNB in this scenario (gnbGate=false), so no RAN" \
+                  "      function is asserted here" | tee -a /out/summary
               fi
               for s in $scripts; do
-                bash "/scripts/$s" >/tmp/verdict 2>/tmp/detail || true
+                script_name=${s%%@*}
+                gnb_fn=""
+                [ "$script_name" != "$s" ] && gnb_fn=${s#*@}
+                GNB_FUNCTION="$gnb_fn" bash "/scripts/$script_name" >/tmp/verdict 2>/tmp/detail || true
                 v=$(cat /tmp/verdict)
                 [ -n "$v" ] || v=unknown
-                printf '%-20s %s\n' "$s" "$v" | tee -a /out/summary
+                if [ -n "$gnb_fn" ]; then
+                  label="gnb ${gnb_fn#*:}"
+                else
+                  label="$script_name"
+                fi
+                printf '%-22s %s\n' "$label" "$v" | tee -a /out/summary
                 if [ -s /tmp/detail ]; then
                   tail -n 40 /tmp/detail | tee -a /out/summary
                 fi
                 case "$v" in
                   healthy|skipped) ;;
-                  *) rc=1 ;;
+                  *) rc=1; failing="$failing $s" ;;
                 esac
               done
               if [ "$rc" -eq 0 ]; then
@@ -702,6 +781,12 @@ spec:
                 echo "The first non-healthy gate above names the layer; see state-ownership.md for the restart rule." | tee -a /out/summary
                 exit 1
               fi
+              # A retry re-checks ONLY what was failing. Re-running all twelve rows
+              # after one flaky gate cost ~150 s per attempt (measured 2026-12-01)
+              # and was the main reason passes ran into their deadline; the next
+              # loop pass re-checks everything anyway, so nothing is lost.
+              scripts="${failing# }"
+              echo "re-checking only the failing gate(s): $scripts" | tee -a /out/summary
               echo "retrying final verification in ${delay}s" | tee -a /out/summary
               sleep "$delay"
               if [ "$delay" -lt 120 ]; then
@@ -739,14 +824,22 @@ spec:
     # two items with the same `nsCore`: the core checks run twice (read-only and
     # cheap) and each radio is still checked in its own namespace.
     #
-    # The core is checked BEFORE the gNB: a gNB cannot attach to an AMF that is
-    # not serving.
+    # WHY THESE STAY SEQUENTIAL (measured 2026-12-01 on this cluster): the three
+    # checks were briefly merged into ONE parallel wave, on the theory that a
+    # serial wave costs 90-130 s of pod start-up. It does — but the step node
+    # SERIALISES container creation (~40 s per step pod) and degrades under one
+    # large burst: the same 12 step pods finished at +507 s in a single wave and
+    # at +401 s released in waves of 8, 3 and 1. Fewer pods is the lever that
+    # helps; re-arranging waves does not.
     # -----------------------------------------------------------------------
     - name: reconcile-stack
       inputs:
         parameters:
           - name: nsCore
           - name: nsRan
+          # The gNB functions to gate in this stack, as "<deploy>:<role>" items.
+          - name: gnbFunctions
+            default: "[]"
       steps:
         - - name: check-core
             template: gate
@@ -775,33 +868,21 @@ spec:
                 - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
 
-        # The gnbGate check comes first in every `when` below, so a disabled
-        # gate makes all of them false regardless of the second clause.
-        - - name: check-gnb
-            template: gate
+        # The gNB gate is a CHAIN of its own, one step per function, entered
+        # only when `gnbGate` is on.
+        #
+        # The `when` has to sit on the call, not only on the steps inside it:
+        # Argo resolves a step's `steps.<name>.outputs.parameters.*` references
+        # BEFORE it evaluates that step's `when`, so with the chain inline here
+        # a skipped `check` left `fix`/`settle` pointing at an output that does
+        # not exist and the whole stack step died with "output is an absent
+        # optional".  `chain-ccc` is wired this way for the same reason.
+        - - name: gnb
+            template: chain-gnb
             when: "{{workflow.parameters.gnbGate}} == true"
             arguments:
               parameters:
-                - {name: script, value: verify-gnb.sh}
-                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
-                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
-
-        - - name: fix-gnb
-            template: remediate
-            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
-            arguments:
-              parameters:
-                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
-                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
-
-        - - name: settle-gnb
-            template: wait
-            when: "{{workflow.parameters.gnbGate}} == true && '{{steps.check-gnb.outputs.parameters.verdict}}' != 'healthy'"
-            continueOn:
-              failed: true
-            arguments:
-              parameters:
-                - {name: script, value: verify-gnb.sh}
+                - {name: gnbFunctions, value: "{{inputs.parameters.gnbFunctions}}"}
                 - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
 
@@ -827,6 +908,92 @@ spec:
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
 
     # -----------------------------------------------------------------------
+    # chain-gnb — the OCUDU gNB gate for ONE stack, one step per FUNCTION.
+    #
+    # A monolithic gNB is one function and produces one gate. A CU/DU split is
+    # three (CU-CP, CU-UP, DU) and produces three, because the functions own
+    # different planes: N2 lives in the CU-CP, E1 in the CU-UP, F1-C in the DU,
+    # and each of them runs its own E2 agent. Judging them as one would mean
+    # restarting the CU-CP for a fault in the DU — and dropping N2 for the whole
+    # cell while doing it.
+    #
+    # The list is data (`gnbFunctions` on the stack item, rendered from the site
+    # config), so this template never learns how many functions there are.
+    #
+    # It is a template of its own so the gate can be turned OFF without leaving
+    # dangling output references: `reconcile-stack` calls this chain behind
+    # `when: gnbGate == true`, and a skipped step never has its inner `when`s
+    # evaluated (Argo resolves `steps.<name>.outputs...` first, which is also why
+    # `chain-ccc` is wired the same way).
+    # -----------------------------------------------------------------------
+    - name: chain-gnb
+      inputs:
+        parameters:
+          - name: nsCore
+          - name: nsRan
+          # "<deploy>:<role>" per function, as a JSON array. Empty means the
+          # scenario names no functions, in which case gnbGate is false.
+          - name: gnbFunctions
+            default: "[]"
+      steps:
+        - - name: function
+            template: gnb-unit
+            withParam: "{{inputs.parameters.gnbFunctions}}"
+            arguments:
+              parameters:
+                - {name: gnbFunction, value: "{{item}}"}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+    # -----------------------------------------------------------------------
+    # gnb-unit — check -> fix -> settle for ONE gNB function.
+    #
+    # The fix step passes the verdict its own check just produced instead of
+    # calling `--auto`: `--auto` re-derives every layer and could restart the
+    # core or the RIC for a fault this function reported, and it has no way to
+    # know WHICH of the three Deployments the verdict is about.
+    # -----------------------------------------------------------------------
+    - name: gnb-unit
+      inputs:
+        parameters:
+          - name: gnbFunction
+          - name: nsCore
+            default: "core"
+          - name: nsRan
+            default: "ran"
+      steps:
+        - - name: check
+            template: gate
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb-function.sh}
+                - {name: gnbFunction, value: "{{inputs.parameters.gnbFunction}}"}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: fix
+            template: remediate
+            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter'"
+            arguments:
+              parameters:
+                - {name: gnbFunction, value: "{{inputs.parameters.gnbFunction}}"}
+                - {name: verdict, value: "{{steps.check.outputs.parameters.verdict}}"}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+        - - name: settle
+            template: wait
+            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter'"
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-gnb-function.sh}
+                - {name: gnbFunction, value: "{{inputs.parameters.gnbFunction}}"}
+                - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
+                - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
+
+    # -----------------------------------------------------------------------
     # assert-stack — the decider, once per stack.
     #
     # Running it per stack is what keeps attribution honest: one stack failing
@@ -845,6 +1012,7 @@ spec:
                 - {name: nsCore, value: "{{inputs.parameters.nsCore}}"}
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
                 - {name: sims, value: "{{workflow.parameters.sims}}"}
+                - {name: gnbAssertions, value: "{{workflow.parameters.gnbAssertions}}"}
 
     # -----------------------------------------------------------------------
     # chain-nori — the ns-3 simulator (NORI), an OPTIONAL radio.  SINGLETON.

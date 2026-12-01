@@ -38,6 +38,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # verify-gnb.sh pulls in verify-core.sh and verify-ric.sh.
 # shellcheck source=verify-gnb.sh
 . "${SCRIPT_DIR}/verify-gnb.sh"
+# The per-FUNCTION gNB gate: one Deployment per CU/DU split function, each with
+# its own planes. Sourced alongside verify-gnb.sh, which remains the single
+# monolithic gate and is still the fallback when the scenario names no function.
+# shellcheck source=verify-gnb-function.sh
+. "${SCRIPT_DIR}/verify-gnb-function.sh"
 # shellcheck source=verify-influx.sh
 . "${SCRIPT_DIR}/verify-influx.sh"
 # shellcheck source=verify-xapp.sh
@@ -358,8 +363,13 @@ remediate() {
             ;;
 
         # --- leaves: never cascade -------------------------------------------
-        gate:gnb|gate:gnb-n2|gate:gnb-e2)
-            log "gate '$1': gNB is a leaf (nobody caches its state) -> restart the gNB only"
+        #
+        # One function per verdict. GNB_DEPLOY is set from GNB_FUNCTION by
+        # verify-gnb-function.sh (or from the environment for the monolithic
+        # release), so the restart lands on the funcion that owns the plane the
+        # token names -- N2 on the CU-CP, E1 on the CU-UP, F1-C on the DU.
+        gate:gnb|gate:gnb-n2|gate:gnb-e1|gate:gnb-f1c|gate:gnb-e2)
+            log "gate '$1': the gNB function is a leaf (nobody caches its state) -> restart $GNB_DEPLOY only"
             run "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
@@ -608,9 +618,32 @@ remediate() {
 #            KPM is unhealthy; without it here, --auto would report "nothing to
 #            remediate" while the CCC gate is the one failing.
 # ---------------------------------------------------------------------------
+# gnb_function_verdicts — one verdict per gNB function, in order.
+#
+# A monolithic gNB is ONE function and a CU/DU split is three, and the loop
+# names them in `gnbAssertions` (passed here as GNB_FUNCTIONS). Judging only the
+# monolithic release — the behaviour before the split existed — made `--auto`
+# report `deployment ran/ocudu-gnb not found` on a split testbed and never look
+# at the function that was actually broken.
+#
+# `gnb_gate` stays the fallback: a hand run without GNB_FUNCTIONS behaves exactly
+# as before.
+gnb_function_verdicts() {
+    local f list
+    list=$(printf '%s' "${GNB_FUNCTIONS:-}" | tr -d '[]" ' | tr ',' ' ')
+    if [ -z "${list// /}" ]; then
+        gnb_gate
+        return
+    fi
+    for f in $list; do
+        GNB_FUNCTION="$f" gnb_function_gate
+        printf '\n'
+    done
+}
+
 auto_gate() {
     local v
-    for v in "$(core_gate)" "$(gnb_gate)" "$(ueransim_gate)" "$(ric_gate)" "$(influx_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
+    for v in "$(core_gate)" $(gnb_function_verdicts) "$(ueransim_gate)" "$(ric_gate)" "$(influx_gate)" "$(xapp_gate)" "$(ccc_gate)"; do
         if [ "$v" != "$V_HEALTHY" ] && [ "$v" != "$V_SKIPPED" ]; then
             printf '%s' "$v"
             return 0

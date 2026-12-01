@@ -48,6 +48,36 @@ CCC_XAPP_DEPLOY="${CCC_XAPP_DEPLOY:-ricxapp-ccc-python}"
 # CCC controls the DU E2 function only (config-file.json inventoryName is a
 # gnbd_* node); the CU-CP/CU-UP agents (gnb_/gnbc_) never receive CCC control.
 CCC_TARGET_PREFIX="${CCC_TARGET_PREFIX:-gnbd_}"
+# Where to look for the gNB-side acknowledgement of a CCC control.
+#
+# The witness reads the log of the function that OWNS the controlled E2 node.
+# On a monolithic gNB that is the default ($GNB_DEPLOY). On a CU/DU split it is
+# not: the controlled node is a gnbd_* (the DU), the monolithic release does not
+# exist, so the witness found no pod, answered "unreadable", and the gate fell
+# through to gate:ccc-ack although the RAN HAD acknowledged. Measured
+# 2026-12-01: that turned every split pass into a second full assertion attempt
+# (~150 s) and pushed runs into their deadline. The mapping follows
+# CCC_TARGET_PREFIX, so pointing the xApp at another function's agent moves the
+# witness with it.
+ccc_witness_point_at_target() {
+    local suffix container log deploy
+    case "$CCC_TARGET_PREFIX" in
+        gnbd_*)  suffix='-du$';    container=ocudu-du;    log=/var/log/ocudu/current/gnb.log ;;
+        gnbc_*)  suffix='-cu-up$'; container=ocudu-cu-up; log=/var/log/ocudu/cu_up.log ;;
+        gnb_*)   suffix='-cu-cp$'; container=ocudu-cu-cp; log=/var/log/ocudu/cu_cp.log ;;
+        *)       return 0 ;;
+    esac
+    deploy=$(kubectl -n "$NS_RAN" get deploy -o name 2>/dev/null \
+        | sed 's|.*/||' | grep -E -- "$suffix" | head -n1)
+    # A monolithic release has none of those names: keep the defaults.
+    [ -n "$deploy" ] || return 0
+    [ "$deploy" = "$GNB_DEPLOY" ] && return 0
+    GNB_DEPLOY="$deploy"
+    GNB_CONTAINER_NAME="$container"
+    GNB_LOG_FILE="$log"
+    export GNB_DEPLOY GNB_CONTAINER_NAME GNB_LOG_FILE
+    log "gNB-log witness -> $NS_RAN/$GNB_DEPLOY (the function that owns the controlled node)"
+}
 # The activity window. Test mode sends every test_interval_seconds (10 s), so
 # 5 minutes holds dozens of send/ACK pairs.
 CCC_WINDOW="${CCC_WINDOW:-5m}"
@@ -267,6 +297,7 @@ ccc_gate() {
         # default_handler logged msg type 12041 about 6x/min while the CCC xApp
         # saw none). The gNB's own log settles whether the control was applied.
         local gnb_ack coverage acked
+        ccc_witness_point_at_target
         if gnb_ack=$(gnb_control_ack_window "$CCC_GNB_ACK_WINDOW"); then
             read -r coverage acked <<< "$gnb_ack"
             if [ "${acked:-0}" -gt 0 ]; then

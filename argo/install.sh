@@ -157,20 +157,46 @@ if [ "$INSTALL_CRON" = "true" ]; then
     validate "${SCRIPT_DIR}/cronworkflow-reconcile.yaml"
 fi
 
+# apply_file <manifest> — create or replace, never `apply`.
+#
+# `kubectl apply` stores the ENTIRE manifest in the object's
+# last-applied-configuration annotation, so once the WorkflowTemplate (or the
+# scripts ConfigMap) grew past the 256 KiB annotation limit the apply was
+# REJECTED with `metadata.annotations: Too long` — and because the error was not
+# checked, the object silently kept its PREVIOUS content. Found 2026-12-01: the
+# loop in the cluster was still running a template from before the per-function
+# gNB gate, which made a pass look slow and made the edits look ineffective.
+# These objects are generated whole, so they have no use for that annotation.
+apply_file() {
+    if ! kubectl -n "$NS" replace -f "$1" >/dev/null 2>&1; then
+        kubectl -n "$NS" create -f "$1"
+    fi
+}
+
 say "RBAC"
 kubectl apply -f "${SCRIPT_DIR}/rbac.yaml"
 
 say "scripts ConfigMap (refresh this after editing ops/scripts/)"
-kubectl -n "$NS" create configmap ka6g-ops-scripts \
+# `kubectl apply` keeps a copy of the whole manifest in the
+# last-applied-configuration annotation, and this ConfigMap carries every
+# script: once ops/scripts/ grew past ~256 KiB the apply was REJECTED with
+# `metadata.annotations: Too long`, the ConfigMap silently kept the OLD
+# scripts, and a step pod ran a stale gate that no longer matched the working
+# tree (found 2026-12-01: verify-ccc-xapp.sh was one edit behind). A generated
+# ConfigMap has no use for that annotation, so it is replaced instead.
+cm_manifest=$(kubectl -n "$NS" create configmap ka6g-ops-scripts \
     --from-file="${OPS_DIR}/scripts/" \
-    --dry-run=client -o yaml | kubectl apply -f -
+    --dry-run=client -o yaml)
+if ! printf '%s' "$cm_manifest" | kubectl -n "$NS" replace -f - >/dev/null; then
+    printf '%s' "$cm_manifest" | kubectl -n "$NS" create -f -
+fi
 
 say "WorkflowTemplate"
-kubectl apply -f "${SCRIPT_DIR}/workflowtemplate-ops.yaml"
+apply_file "${SCRIPT_DIR}/workflowtemplate-ops.yaml"
 
 if [ "$INSTALL_CRON" = "true" ]; then
-    say "CronWorkflow (reconcile loop) — ships in DRY_RUN=true"
-    kubectl apply -f "${SCRIPT_DIR}/cronworkflow-reconcile.yaml"
+    say "CronWorkflow (reconcile loop) — controlled by argo.cron in testbed.yaml"
+    apply_file "${SCRIPT_DIR}/cronworkflow-reconcile.yaml"
 else
     say "CronWorkflow NOT applied (INSTALL_CRON=false)"
     echo "Before enabling it, validate the gates by hand on a healthy testbed:"
