@@ -153,6 +153,11 @@ USERPLANE_ATTRIB_MIN_BYTES="${USERPLANE_ATTRIB_MIN_BYTES:-400}"
 USERPLANE_UE_IP="${USERPLANE_UE_IP:-}"
 #: How far back an SMF address assignment may be to be considered a candidate.
 USERPLANE_UE_MAX_AGE="${USERPLANE_UE_MAX_AGE:-600}"
+#: Seconds to watch the UE's own traffic before judging the split leg.  The
+#: UPF's NAT counter and the CU-UP's NG-U counters are sampled at both ends of
+#: this window; a UE that is passing no traffic at all leaves it at 0 and the
+#: gate falls back to an inbound probe (or reports `skipped`).
+USERPLANE_TRAFFIC_WINDOW="${USERPLANE_TRAFFIC_WINDOW:-12}"
 #: 0 = skip the internet probe (a lab without egress); steps 1-3 still run.
 USERPLANE_SKIP_EGRESS="${USERPLANE_SKIP_EGRESS:-0}"
 
@@ -259,12 +264,14 @@ _up_end() {
     echo "$1"
 }
 
-#: Live PDU sessions on the split CU-UP, as `ue=N` tokens.
+#: Live PDU sessions on the split CU-UP, as the E1 UE identity.
 #:
 #: The CU-UP does not expose a session table, but its E1 log does: a
 #: BearerContextSetupRequest opens a UE context and a BearerContextReleaseComplete
-#: closes it. Replaying the tail in order is exact for a bounded window and
-#: needs no extra RBAC or API.
+#: closes it.  The identity is the E1 `cu_cp_ue=N` field, NOT `ue=N`: the E1
+#: lines read `Rx PDU cu_cp_ue=87 BearerContextSetupRequest`, while `ue=N` only
+#: appears on the internal `[CU-UP]` lines (and with a trailing colon).  Matching
+#: `ue=` missed every setup and the gate always reported "no live session".
 _cuup_live_ues() {
     local ns="$1" pod="$2" ctr="$3"
     kubectl -n "$ns" exec "$pod" -c "$ctr" -- \
@@ -272,12 +279,12 @@ _cuup_live_ues() {
         | awk '
             /BearerContextSetupRequest/ {
                 u = ""
-                for (i = 1; i <= NF; i++) if ($i ~ /^ue=[0-9]+$/) { u = $i; break }
+                for (i = 1; i <= NF; i++) if ($i ~ /^cu_cp_ue=[0-9]+$/) { u = $i; break }
                 if (u != "") act[u] = 1
             }
             /BearerContextReleaseComplete/ {
                 u = ""
-                for (i = 1; i <= NF; i++) if ($i ~ /^ue=[0-9]+$/) { u = $i; break }
+                for (i = 1; i <= NF; i++) if ($i ~ /^cu_cp_ue=[0-9]+$/) { u = $i; break }
                 if (u != "") act[u] = 0
             }
             END { for (u in act) if (act[u] == 1) print u }'
@@ -742,13 +749,39 @@ userplane_gate() {
         fi
         log "live PDU session(s) on '${gnb}-cu-up': ${live//$'\n'/, }"
 
-        local candidates="$USERPLANE_UE_IP" ip r0 t0 r1 t1 res
-        [ -n "$candidates" ] || candidates=$(_recent_ue_ips 5 "$USERPLANE_UE_MAX_AGE")
-        if [ -z "$candidates" ]; then
-            log_warn "no recent UE address from the SMF log — set USERPLANE_UE_IP to probe the split path"
-            _up_note "split radio leg NOT exercised (no candidate UE address)"
-            _up_end "$V_SKIPPED"; return
+        # Judge the split leg from the UE's OWN traffic, not from an inbound
+        # ping.  The UPF's NAT counter proves the uplink left through the core,
+        # the CU-UP's NG-U tx proves it forwarded it, and rx proves the reply
+        # came back.  The first version assumed the UE answers inbound ICMP; the
+        # live UE (2026-12-02) does not, and the gate reported a downlink fault
+        # while the UE was passing traffic normally.
+        local nat0 nat1 cu0 cu1 crx0 ctx0 crx1 ctx1
+        cu0=$(_iface_bytes "$NS_RAN" "$cuup_pod" "$cuup_ctr" "n3")
+        nat0=$(_nat_bytes)
+        sleep "$USERPLANE_TRAFFIC_WINDOW"
+        cu1=$(_iface_bytes "$NS_RAN" "$cuup_pod" "$cuup_ctr" "n3")
+        nat1=$(_nat_bytes)
+        read -r crx0 ctx0 <<< "$cu0"
+        read -r crx1 ctx1 <<< "$cu1"
+        local dnat=$((nat1 - nat0)) drx=$((crx1 - crx0)) dtx=$((ctx1 - ctx0))
+        log "UE traffic window (${USERPLANE_TRAFFIC_WINDOW}s): UPF NAT +${dnat} B, CU-UP n3 tx +${dtx} B, rx +${drx} B"
+        if [ "$dtx" -gt 0 ] && [ "$drx" -gt 0 ] && [ "$dnat" -gt 0 ]; then
+            log "  the UE's uplink was NATed and the replies came back through the split gNB"
+            _up_note "split radio leg ok (UE traffic: NAT +${dnat} B, n3 +${dtx}/+${drx} B)"
+            _up_end "$V_HEALTHY"; return
         fi
+        if [ "$dtx" -gt 0 ] && [ "$dnat" -le 0 ]; then
+            log_err "the UE's uplink reached the CU-UP but the UPF NATed nothing — the core dropped it"
+            _up_end "$V_GATE_USERPLANE_CORE"; return
+        fi
+        if [ "$dtx" -gt 0 ] && [ "$drx" -le 0 ]; then
+            log_err "the UE's uplink was NATed but no reply came back to the CU-UP"
+            log_err "  (upstream/internet, or the UPF -> CU-UP leg)"
+            _up_end "$V_GATE_USERPLANE_DOWNLINK"; return
+        fi
+        log_warn "no UE traffic during the window — falling back to an inbound probe"
+        local candidates="$USERPLANE_UE_IP"
+        [ -n "$candidates" ] || candidates=$(_recent_ue_ips 5 "$USERPLANE_UE_MAX_AGE")
 
         local tried=""
         for ip in $candidates; do
@@ -770,11 +803,15 @@ userplane_gate() {
                     ;;
                 fail)
                     if [ -n "$r0" ] && [ -n "$r1" ] && [ $((r1 - r0)) -gt 0 ]; then
-                        log_err "UPF -> UE ${ip}: the request reached the CU-UP (N3 rx +$((r1 - r0)) B) but no reply came back"
-                        log_err "  the loss is between the CU-UP and the UE: F1-U, DU or the radio link"
-                        _up_end "$V_GATE_USERPLANE_DOWNLINK"; return
+                        # The request reached the CU-UP, but the UE is not
+                        # replying.  Without UE-originated traffic this cannot
+                        # be told apart from a board that drops inbound ICMP
+                        # (the live UE does), so it is NOT a gate.
+                        log_warn "UPF -> UE ${ip}: the request reached the CU-UP (N3 rx +$((r1 - r0)) B) but the UE did not answer"
+                        log_warn "  a board that drops inbound ICMP looks identical; the UE's own uplink is the evidence"
+                    else
+                        log_warn "UPF -> UE ${ip}: no reply and the CU-UP saw nothing — stale address, not a proven fault"
                     fi
-                    log_warn "UPF -> UE ${ip}: no reply and the CU-UP saw nothing — stale address, not a proven fault"
                     ;;
                 *)
                     log_warn "UPF -> UE ${ip}: no measurement (broken probe)"
