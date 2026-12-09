@@ -184,6 +184,9 @@ gate:o1-adapter  # a sidecar in the OCUDU pod fails to start — never auto-reme
 gate:gnb-n2      # no satisfactory N2 attach to the AMF
 gate:gnb-e2      # the gNB does not report an accepted E2 setup
 gate:core-n2     # the 5G core cannot serve the RAN
+gate:core-sbi    # the AMF cannot reach the SMF: it dials an address no pod holds
+                 # (an NF was recreated and got a new pod IP; the peer cached the old one)
+gate:core-pfcp   # same, for the SMF -> UPF PFCP leg ↔ UEs get sessions and lose them
 gate:e2mgr       # the gNB claims E2 ok but one or more expected RIC nodes are not connected
 gate:sdl         # the SDL is unreachable, or e2mgr has the node but never wrote it
 gate:xapp-sub    # an xApp subscription target repeatedly fails
@@ -975,6 +978,8 @@ human (no automated action for that gate, or the budget is spent).
 | --- | --- | --- |
 | `gate:gnb-n2`, `gate:gnb-e2` | restart the gNB | Leaf: nobody caches its state. |
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
+| `gate:core-sbi` | restart SMF, **then** AMF | Every NF gets a new pod IP when it is recreated, so whoever discovered it must be restarted after it (`run` waits for each rollout). The SMF is restarted too because the failure only proves the pointer, not which half moved. |
+| `gate:core-pfcp` | restart UPF, SMF, **then** AMF | Same defect one hop earlier: the SMF caches the UPF's pod IP, and a restarted SMF hands the AMF a new address of its own — hence the full chain, in dependency order. |
 | `gate:e2mgr`, `gate:sdl` | restart RIC owner, then the gNB | See `state-ownership.md` — the RIC forgot the node, the gNB has not. |
 | `gate:xapp-sub`, `gate:xapp-health` | restart the xApp | Leaf. |
 | `skipped` (young xApp) | **never** | The pod is younger than `XAPP_HEALTH_MIN_AGE`; an empty health window measures its age, not its health. Restarting it would reset the very clock being measured, so an acting loop could restart a healthy xApp once per pass until its budget ran out. |

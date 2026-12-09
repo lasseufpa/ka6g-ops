@@ -5,7 +5,12 @@
 # shallow: this is a *precondition* check so that a gNB which cannot attach is
 # not blamed when the core is the actual fault.
 #
-# Verdict: healthy | gate:deps | gate:core-n2 | unknown
+# Plus one depth check that the pod states cannot give: whether the NFs can
+# still reach each other. Every NF gets a new pod IP when it is recreated, and a
+# peer that already discovered it keeps dialling the old one, so "all pods
+# Running" is not the same as "the core works".
+#
+# Verdict: healthy | gate:deps | gate:core-n2 | gate:core-sbi | gate:core-pfcp | unknown
 #
 # Standalone:  ./verify-core.sh          (detail on stderr, verdict on stdout)
 # Composable:  . ./verify-core.sh && core_gate
@@ -51,6 +56,28 @@ core_gate() {
     if ! pod_is_running "$NS_CORE" "$CORE_UPF"; then
         log_err "$CORE_UPF has no Running pod — N3/downlink will not work"
         echo "gate:core-n2"
+        return
+    fi
+
+    # --- can the NFs still reach each other? --------------------------------
+    # Pod states cannot answer this: the failure mode is a *healthy* AMF
+    # dialling a pod IP that no longer exists (see lib.sh amf_sbi_stale).
+    local stale
+    stale=$(amf_sbi_stale)
+    if [ "$stale" = "yes" ]; then
+        log_err "the AMF cannot reach the SMF: it keeps dialling an SBI peer that no"
+        log_err "  longer exists, so every PDU-session setup is answered with"
+        log_err "  'payload was not forwarded'. An NF was recreated and came back with a"
+        log_err "  new pod IP; restarting the AMF makes it re-discover the SMF."
+        echo "gate:core-sbi"
+        return
+    fi
+
+    stale=$(smf_pfcp_stale)
+    if [ "$stale" = "yes" ]; then
+        log_err "the SMF cannot reach the UPF: it keeps dialling a PFCP peer that no"
+        log_err "  longer exists, so sessions are created and then torn down."
+        echo "gate:core-pfcp"
         return
     fi
 

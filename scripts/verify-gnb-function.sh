@@ -341,6 +341,19 @@ gnb_function_gate() {
             echo "$V_UNKNOWN"
             return
         fi
+
+        # A kernel association proves a SOCKET, not an attachment (see
+        # lib.sh gnb_n2_is_stale): the peer can vanish without an abort and the
+        # local stack keeps the association ESTABLISHED indefinitely. The AMF
+        # is asked, and only an AMF-side contradiction turns this red.
+        if [ "$(gnb_n2_is_stale)" = "yes" ]; then
+            log_err "the N2 association in $NS_RAN/$GNB_DEPLOY is STALE — the AMF does not"
+            log_err "  have this gNB attached, so nothing is actually reaching the core."
+            log_err "  Restarting the function recreates the network namespace and re-ARPs."
+            gnb_log_grep "$GNB_N2_FAIL_REGEX"
+            echo "gate:gnb-n2"
+            return
+        fi
     fi
 
     if [ "$GNB_ROLE" = "cu_up" ]; then

@@ -27,6 +27,23 @@ The ordering of restarts in this testbed is not a convention. It falls out of
 Leaves are `ocudu-gnb` and both xApps: nothing caches *their* state, so
 restarting a leaf never cascades.
 
+## The one piece of state nobody owns: a pod IP
+
+Every Open5GS NF is addressed by its **pod IP**, and a pod IP is re-issued on
+every recreation. Consumer NFs cache the address they discovered, so a rollout
+silently invalidates every peer that already knows the old one — no pod changes
+phase, nothing crashes, and the failure only appears when the next session is
+attempted (2026-12-09: the SMF was recreated, the AMF dialled the old address for
+17 h, and every UE got `payload was not forwarded` while all gates were green).
+
+The chain is `UPF -> SMF -> AMF`: each caches the one before it, so the restart
+order is the same as the discovery order — **UPF, then SMF, then AMF**. That is
+what `gate:core-pfcp` (the first hop went stale) and `gate:core-sbi` (the second
+did) encode, and it is why neither may be reordered. Detection lives in
+`lib.sh::amf_sbi_stale` / `smf_pfcp_stale`: an address named in a connect
+failure that no pod holds any more, while the peer itself is alive, is a stale
+pointer and nothing else.
+
 The two xApps are not peers, though. CCC is **downstream of KPM**: KPM is its
 data source in dynamic mode and the evidence that the E2 node is registered in
 either mode. That is why `verify-ccc-xapp.sh` runs the KPM gate first and

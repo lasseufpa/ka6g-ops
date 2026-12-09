@@ -499,6 +499,24 @@ remediate() {
                 "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
+        # Both of these are the SAME defect: a restarted NF comes back with a
+        # new pod IP and the peer that discovered it keeps dialling the old one.
+        # `run` restarts in the order given and waits for each rollout, so the
+        # list IS the dependency order — never reorder these:
+        #   UPF -> SMF -> AMF, because each one discovers the previous.
+        gate:core-sbi)
+            log "gate '$1': the AMF points at a dead SMF address -> restart SMF, then AMF"
+            run "$NS_CORE:deploy:$CORE_SMF" \
+                "$NS_CORE:deploy:$CORE_AMF"
+            ;;
+
+        gate:core-pfcp)
+            log "gate '$1': the SMF points at a dead UPF address -> restart UPF, SMF, then AMF"
+            run "$NS_CORE:deploy:$CORE_UPF" \
+                "$NS_CORE:deploy:$CORE_SMF" \
+                "$NS_CORE:deploy:$CORE_AMF"
+            ;;
+
         # --- rApp / Non-Rt RIC ------------------------------------------------
         # The Deployment is created by ONAP ACM from the rApp chart, so a
         # pod-level restart is safe and is what clears a wedged container. The

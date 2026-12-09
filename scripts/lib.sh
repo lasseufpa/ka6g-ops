@@ -1231,6 +1231,106 @@ gnb_sctp_peer_state() {
 # gnb_sctp_peer_up <peer-port> — boolean convenience wrapper.
 gnb_sctp_peer_up() { [ "$(gnb_sctp_peer_state "$1")" = "up" ]; }
 
+# ---------------------------------------------------------------------------
+# AMF-side N2 witness — a SECOND opinion on whether an N2 association is real.
+#
+# WHY (2026-12-07): the kernel keeps an association ESTABLISHED after the peer
+# has gone away, as long as nothing tears the socket down. On 2026-12-07 the gNB
+# held an `ESTAB` N2 association for hours while the AMF reported ZERO gNBs and
+# logged `gNB-N2[172.21.6.96] connection refused` against every reconnect. The
+# gNB's neighbour table still pointed at the MAC of a PREVIOUS AMF pod, so its
+# reconnect loop timed out and the dead socket was never closed. Both gates
+# called that `healthy`, and the reconcile loop restarted nothing.
+#
+# So /proc/net/sctp/assocs is necessary but NOT sufficient: it proves a socket,
+# not an attachment. The AMF is the only side that knows:
+#
+#   * its Prometheus gauge `gnb` is the number of gNB contexts it holds. It is
+#     read from inside the AMF pod on 127.0.0.1 (Service ClusterIPs do not work
+#     for these APIs here — see the RIC notes) and it is a CURRENT STATE.
+#   * its log records, per gNB address, `gNB-N2 accepted[<ip>]` and
+#     `gNB-N2[<ip>] connection refused!!!` (the latter is emitted when a second
+#     NGAP association arrives from an address the AMF already holds).
+#
+# A broken measurement must never become a failure verdict: every helper here
+# distinguishes "the AMF says no" from "the AMF could not be asked".
+# ---------------------------------------------------------------------------
+AMF_METRICS_PORT="${AMF_METRICS_PORT:-9090}"
+# Window used for the per-address log check. Long enough to cover a reconcile
+# pass and a retry, short enough that the read stays bounded.
+AMF_N2_WINDOW="${AMF_N2_WINDOW:-30m}"
+
+# amf_gnb_count — the AMF's registered-gNB count, or empty when it cannot be read.
+amf_gnb_count() {
+    local out
+    out=$(kubectl -n "$NS_CORE" exec "deploy/$CORE_AMF" -- \
+        curl -s --max-time 4 "http://127.0.0.1:${AMF_METRICS_PORT}/metrics" 2>/dev/null) || return 1
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out" | awk '$1 == "gnb" { print $2; found = 1 } END { exit(found ? 0 : 1) }'
+}
+
+# amf_n2_verdict <gnb-n2-ip> — accepted | refused | absent | unknown
+#
+#   accepted  the most recent AMF event for that address is an N2 acceptance
+#   refused   the most recent one is an NG Setup refusal (stale AMF context)
+#   absent    no event for that address in the window (a long-lived attach logs
+#             nothing, so the log alone cannot judge it)
+#   unknown   the AMF log could not be read
+amf_n2_verdict() {
+    local ip="$1" lines last_ok last_bad
+    [ -n "$ip" ] || { printf 'unknown'; return 0; }
+    lines=$(kubectl -n "$NS_CORE" logs "deploy/$CORE_AMF" --since="$AMF_N2_WINDOW" 2>/dev/null) ||
+        { printf 'unknown'; return 0; }
+    [ -n "$lines" ] || { printf 'absent'; return 0; }
+    # grep -F on the address: the AMF colours its log, and a dotted address in a
+    # regex matches more than intended.
+    last_ok=$(printf '%s\n' "$lines" | grep -nF "gNB-N2 accepted[$ip]" | tail -n1 | cut -d: -f1)
+    last_bad=$(printf '%s\n' "$lines" | grep -nF "gNB-N2[$ip] connection refused" | tail -n1 | cut -d: -f1)
+    if [ -z "$last_ok" ] && [ -z "$last_bad" ]; then
+        printf 'absent'
+    elif [ -n "$last_bad" ] && { [ -z "$last_ok" ] || [ "$last_bad" -gt "$last_ok" ]; }; then
+        printf 'refused'
+    else
+        printf 'accepted'
+    fi
+}
+
+# gnb_n2_is_stale — "yes" | "no" | "unknown"
+#
+# Answers exactly the question the SCTP table cannot: does the AMF agree that
+# this gNB is attached? "yes" is only returned on evidence from the AMF, and the
+# zero-gNB case is sampled TWICE (a gNB that is completing NG Setup right now
+# shows a live association with zero registered contexts for a moment), so a
+# startup is not mistaken for a stale socket.
+gnb_n2_is_stale() {
+    local ip verdict count
+    ip="${GNB_N2_ADDR:-$(first_addr_from_nad "$NS_RAN" "$NAD_GNB_N2" 2>/dev/null)}"
+    verdict=$(amf_n2_verdict "$ip")
+    log "AMF N2 witness: addr=${ip:-unknown} verdict=$verdict"
+    if [ "$verdict" = "refused" ]; then
+        log_err "the AMF is refusing this gNB's NG Setup (gNB-N2[$ip] connection refused)"
+        log_err "  it still holds a context for that address, so the new association is dropped"
+        printf 'yes'
+        return 0
+    fi
+    if ! count=$(amf_gnb_count); then
+        log_warn "cannot read the AMF gNB count — judging N2 on the SCTP table alone"
+        printf 'unknown'
+        return 0
+    fi
+    if [ "$count" = "0" ]; then
+        sleep "${GNB_N2_RECHECK:-3}"
+        count=$(amf_gnb_count) || { printf 'unknown'; return 0; }
+        if [ "$count" = "0" ]; then
+            log_err "the AMF reports 0 registered gNBs while this gNB has an N2 association"
+            printf 'yes'
+            return 0
+        fi
+    fi
+    log "AMF gNB count=$count"
+    printf 'no'
+}
+
 gnb_n2_log_ok() { [ "$(gnb_log_verdict "$GNB_N2_OK_REGEX" "$GNB_N2_FAIL_REGEX")" = "ok" ]; }
 gnb_e2_log_ok() { [ "$(gnb_log_verdict "$GNB_E2_OK_REGEX" "$GNB_E2_FAIL_REGEX")" = "ok" ]; }
 

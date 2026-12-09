@@ -354,6 +354,25 @@ for f in sorted(glob.glob(os.path.join(d, "*.sh"))):
         continue
     text[os.path.basename(f)] = open(f).read()
 
+def without_heredocs(t):
+    # A heredoc body is another language's source, not shell this gate runs:
+    # verify-userplane.sh feeds a Python program to `python3 -` and its
+    # `def main():` / `sys.exit(main())` are inert text. Scanning them flagged
+    # a phantom "calls main(), defined only in remediate.sh" blocker.
+    out, delim = [], None
+    for line in t.splitlines():
+        if delim is not None:
+            if line.strip() == delim:
+                delim = None
+            continue
+        m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if m:
+            delim = m.group(2)
+        out.append(line)
+    return "\n".join(out)
+
+text = {b: without_heredocs(t) for b, t in text.items()}
+
 defs = {b: set(re.findall(r"^([a-z_][a-z0-9_]*)\(\)", t, re.M)) for b, t in text.items()}
 
 def sourced(t):
@@ -373,6 +392,11 @@ def call_position_names(t):
     names = set()
     for seg in re.split(r"[;&|()\n]|\$\(|\$\{", t):
         seg = seg.strip()
+        # `name=$(...)` is an ASSIGNMENT, not a call. Without this, any local
+        # variable that happens to share a helper's name (upf_ip, ...) was
+        # reported as a cross-file call it could never make.
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", seg):
+            continue
         m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", seg)
         if m:
             names.add(m.group(1))

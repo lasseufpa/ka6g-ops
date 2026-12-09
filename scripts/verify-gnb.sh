@@ -198,6 +198,16 @@ gnb_gate() {
         echo "gate:gnb-n2"
         return
     fi
+    # A live SCTP association is not proof of attachment (lib.sh
+    # gnb_n2_is_stale): after the peer vanishes without an abort the socket
+    # stays ESTABLISHED while the AMF holds no gNB for us.
+    if [ "$(gnb_n2_is_stale)" = "yes" ]; then
+        log_err "the N2 association is STALE — the AMF does not have this gNB attached"
+        log_err "  (restarting the gNB recreates the network namespace and re-ARPs)"
+        gnb_log_grep "$GNB_N2_FAIL_REGEX"
+        echo "gate:gnb-n2"
+        return
+    fi
     log "N2 attach: ok"
 
     # --- 3. E2 (this is only the gNB's own claim — see header) --------------
