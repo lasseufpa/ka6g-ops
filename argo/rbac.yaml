@@ -190,6 +190,12 @@ rules:
   - apiGroups: [k8s.cni.cncf.io]
     resources: [network-attachment-definitions]
     verbs: [get, list]
+  # With the N2/N3 plane on the pod network there are no NADs to read at all:
+  # the radios are pinned to a Service in the core namespace instead. Reading
+  # that Service is how a gate tells the two planes apart.
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
   - apiGroups: [apps]
     resources: [deployments, statefulsets]
     verbs: [get, list, watch, patch]
@@ -235,6 +241,12 @@ rules:
   - apiGroups: [k8s.cni.cncf.io]
     resources: [network-attachment-definitions]
     verbs: [get, list]
+  # ... but on the pod-network plane those NADs do not exist: the rendezvous is
+  # a Service here (open5gs-amf-n2-svc), and its presence is what tells the two
+  # planes apart.
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
   - apiGroups: [apps]
     resources: [deployments, statefulsets]
     verbs: [get, list, watch, patch]

@@ -40,6 +40,10 @@ NS_NONRTRIC="${NS_NONRTRIC:-nonrtric}"
 GNB_DEPLOY="${GNB_DEPLOY:-ocudu-gnb}"      # ran
 CORE_AMF="${CORE_AMF:-open5gs-amf}"        # core
 CORE_UPF="${CORE_UPF:-open5gs-upf}"        # core
+CORE_SMF="${CORE_SMF:-open5gs-smf}"        # core (SBI peer of the AMF, PFCP peer of the UPF)
+# With the N2/N3 plane on the pod network there are no NADs at all: the radios
+# are pinned to this Service instead (core-helm-charts/open5gs, n2n3-service).
+CORE_N2_SVC="${CORE_N2_SVC:-open5gs-amf-n2-svc}"
 XAPP_NAME="${XAPP_NAME:-hw-python}"        # ricxapp, pods are ricxapp-<name>-*
 XAPP_DEPLOY="${XAPP_DEPLOY:-ricxapp-${XAPP_NAME}}"
 
@@ -893,6 +897,20 @@ first_addr_from_nad() {
 # Prints nothing and returns 0 when the NAD is readable but its mode is not one
 # we recognise. Returns non-zero when the NAD could not be read at all, which
 # the caller must not confuse with "there is no transport here".
+# core_uses_pod_net — "yes" | "no"
+#
+# The pod-network plane is the only one that renders the rendezvous Service
+# (core-helm-charts/open5gs/templates/n2n3-service.yaml), so its presence is a
+# definitive answer and needs no NAD listing — an absent NAD and an unreadable
+# one look identical to `kubectl get`, and reading past a permission error here
+# would turn a broken measurement into a green gate.
+core_uses_pod_net() {
+    local svc_ip
+    svc_ip=$(kubectl -n "$NS_CORE" get service "$CORE_N2_SVC" \
+        -o jsonpath='{.spec.clusterIP}' 2>/dev/null) || svc_ip=""
+    if [ -n "$svc_ip" ]; then printf 'yes'; else printf 'no'; fi
+}
+
 mininet_mode() {
     local cfg
     cfg=$(nad_config "$1" "$2") || return 1
@@ -1269,6 +1287,18 @@ amf_gnb_count() {
     printf '%s\n' "$out" | awk '$1 == "gnb" { print $2; found = 1 } END { exit(found ? 0 : 1) }'
 }
 
+# gnb_pod_addr — the gNB pod's pod-network address.
+#
+# The N2 witness needs the address the AMF logs as the peer. In core-L2 mode
+# that is the macvlan address from the NAD; with the plane on the pod network
+# there is no NAD at all and the source address is simply the pod IP.
+gnb_pod_addr() {
+    local pod
+    pod=$(find_pod "$NS_RAN" "$GNB_DEPLOY")
+    [ -n "$pod" ] || return 0
+    kubectl -n "$NS_RAN" get pod "$pod" -o jsonpath='{.status.podIP}' 2>/dev/null
+}
+
 # amf_n2_verdict <gnb-n2-ip> — accepted | refused | absent | unknown
 #
 #   accepted  the most recent AMF event for that address is an N2 acceptance
@@ -1305,6 +1335,8 @@ amf_n2_verdict() {
 gnb_n2_is_stale() {
     local ip verdict count
     ip="${GNB_N2_ADDR:-$(first_addr_from_nad "$NS_RAN" "$NAD_GNB_N2" 2>/dev/null)}"
+    # A pod-net radio has no NAD: its N2 source address is the pod IP.
+    [ -n "$ip" ] || ip=$(gnb_pod_addr 2>/dev/null)
     verdict=$(amf_n2_verdict "$ip")
     log "AMF N2 witness: addr=${ip:-unknown} verdict=$verdict"
     if [ "$verdict" = "refused" ]; then
@@ -1329,6 +1361,118 @@ gnb_n2_is_stale() {
     fi
     log "AMF gNB count=$count"
     printf 'no'
+}
+
+# ---------------------------------------------------------------------------
+# Core-internal reachability: AMF -> SMF (SBI) and SMF -> UPF (PFCP).
+#
+# WHY (2026-12-09): every Open5GS NF gets a NEW pod IP whenever it is recreated
+# (any rollout), and a peer that already discovered it keeps dialling the old
+# address. Observed live: the SMF was recreated and came back as 10.233.77.170,
+# while the AMF kept dialling 10.233.76.194 for 17 h:
+#
+#   [sbi] WARNING: [7] Failed to connect to 10.233.76.194 port 7777: No route to host
+#   [amf] ERROR: Cannot receive SBI message
+#   [amf] WARNING: [suci-...] DL NAS transport / NG context has already been removed
+#   [amf] ERROR: nas_5gs_send_back_gsm_message: Expectation `rv == OGS_OK' failed
+#
+# Every pod was Running, so the pod-level checks stayed green and the reconcile
+# loop reported Succeeded while no UE could establish a PDU session.
+#
+# The judgement is deliberately narrow. A failure line names ONE address, and it
+# is only a fault when that address is NOT the live address of the peer today --
+# that excludes the normal startup race (an NF dialling a peer that is still
+# coming up), which names an address that is alive moments later.
+# ---------------------------------------------------------------------------
+CORE_SBI_WINDOW="${CORE_SBI_WINDOW:-10m}"
+CORE_SBI_PORT="${CORE_SBI_PORT:-7777}"
+CORE_PFCP_PORT="${CORE_PFCP_PORT:-8805}"
+
+# core_pod_ips — every pod IP currently in the core namespace, one per line.
+core_pod_ips() {
+    kubectl -n "$NS_CORE" get pods \
+        -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' 2>/dev/null \
+        | grep -E '^[0-9]+\.' || true
+}
+
+# deploy_pod_ip <ns> <pod-name-substring> — the pod IP of the LIVE pod.
+#
+# A Terminating replica keeps its IP until the sandbox is gone, and right after a
+# rollout BOTH the old and the new pod answer to the same name prefix. Taking the
+# first match then reports the address that is being retired, which would make
+# `amf_sbi_stale` compare against the very address the AMF is complaining about
+# and answer "no" — silently cancelling the detection. Same rule as find_pod().
+deploy_pod_ip() {
+    kubectl -n "$1" get pods \
+        -o jsonpath='{range .items[*]}{.status.phase}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.status.podIP}{"\t"}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+        | grep -F -- "$2" \
+        | awk -F'\t' '
+            $4 == "" { next }
+            $1 == "Running" && $2 == "" && $3 != "" { print $3; exit }
+            { if (first == "" && $3 != "") first = $3 }
+            END { if (first != "") print first }'
+}
+
+# _peer_from_log <port> — the LAST peer address on stdin that a connect failure
+# names. Two shapes, both from Open5GS:
+#   "Failed to connect to <ip> port <port>: No route to host"   (SBI client)
+#   "... association with peer [<ip>]:<port> failed"            (PFCP client)
+# Split out from the kubectl calls so the parsing is testable offline.
+_peer_from_log() {
+    local port="$1"
+    sed -nE \
+        -e "s/.*Failed to connect to ([0-9]{1,3}(\.[0-9]{1,3}){3}) port ${port}([^0-9].*)?$/\1/p" \
+        -e "s/.*peer \[([0-9]{1,3}(\.[0-9]{1,3}){3})\]:${port}([^0-9].*)?$/\1/p" \
+        | tail -n1
+}
+
+# amf_sbi_stale — "yes" | "no" | "unknown"
+#
+#   yes      the AMF names an SBI peer that is not a live pod while the SMF
+#            itself HAS a live address -> the pointer is stale, nothing is
+#            actually broken, and an AMF restart fixes it
+#   no       no failure, or the named address is the SMF's live address
+#   unknown  the AMF names a dead peer and the SMF has no address at all
+#            (the SMF is the broken half, not the pointer)
+amf_sbi_stale() {
+    local log dead smf_ip
+    log=$(kubectl -n "$NS_CORE" logs "deploy/$CORE_AMF" --since="$CORE_SBI_WINDOW" 2>/dev/null) || {
+        printf 'unknown'; return 0; }
+    dead=$(printf '%s\n' "$log" | _peer_from_log "$CORE_SBI_PORT")
+    [ -n "$dead" ] || { printf 'no'; return 0; }
+    smf_ip=$(deploy_pod_ip "$NS_CORE" "$CORE_SMF")
+    if [ -z "$smf_ip" ]; then
+        log_warn "the AMF cannot reach $dead:$CORE_SBI_PORT and $CORE_SMF has no pod IP"
+        printf 'unknown'; return 0
+    fi
+    if [ "$dead" = "$smf_ip" ]; then
+        log_warn "the AMF logged trouble reaching $dead:$CORE_SBI_PORT, but that IS the SMF's"
+        log_warn "  live address — not a stale pointer, so a restart is not the answer"
+        printf 'no'; return 0
+    fi
+    log "AMF is dialling ${dead}:${CORE_SBI_PORT}; the SMF is at ${smf_ip}"
+    printf 'yes'
+}
+
+# smf_pfcp_stale — same question for the SMF -> UPF leg. "yes" when the SMF
+# names a dead PFCP peer while the UPF has a live address.
+smf_pfcp_stale() {
+    local log dead upf_addr
+    log=$(kubectl -n "$NS_CORE" logs "deploy/$CORE_SMF" --since="$CORE_SBI_WINDOW" 2>/dev/null) || {
+        printf 'unknown'; return 0; }
+    dead=$(printf '%s\n' "$log" | _peer_from_log "$CORE_PFCP_PORT")
+    [ -n "$dead" ] || { printf 'no'; return 0; }
+    upf_addr=$(deploy_pod_ip "$NS_CORE" "$CORE_UPF")
+    if [ -z "$upf_addr" ]; then
+        log_warn "the SMF cannot reach $dead:$CORE_PFCP_PORT and $CORE_UPF has no pod IP"
+        printf 'unknown'; return 0
+    fi
+    if [ "$dead" = "$upf_addr" ]; then
+        log_warn "the SMF logged PFCP trouble with $dead, but that IS the UPF's live address"
+        printf 'no'; return 0
+    fi
+    log "SMF is dialling ${dead}:${CORE_PFCP_PORT}; the UPF is at ${upf_addr}"
+    printf 'yes'
 }
 
 gnb_n2_log_ok() { [ "$(gnb_log_verdict "$GNB_N2_OK_REGEX" "$GNB_N2_FAIL_REGEX")" = "ok" ]; }
