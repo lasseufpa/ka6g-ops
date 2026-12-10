@@ -298,16 +298,6 @@ mininet_gate() {
 
     # --- mode detection (declarative; no pod needs to be executable) --------
     local gnb_mode core_mode unreadable=0
-    # The pod-network plane has no NADs to read, so it is detected first and is
-    # not a fault: nothing about N2/N3 traffic crosses the emulated transport.
-    local plane
-    plane=$(core_uses_pod_net)
-    if [ "$plane" = "yes" ]; then
-        log "the radios reach the core over the pod network (service/$CORE_N2_SVC) —"
-        log "  no macvlan NADs and nothing on the emulated transport to check"
-        echo "$V_SKIPPED"
-        return
-    fi
     gnb_mode=$(mininet_mode "$NS_RAN" "$NAD_GNB_N2")  || unreadable=1
     core_mode=$(mininet_mode "$NS_CORE" "$NAD_AMF_N2") || unreadable=1
     log "topology mode: gNB='${gnb_mode:-unknown}' core='${core_mode:-unknown}'"
@@ -320,8 +310,7 @@ mininet_gate() {
         # and that is `unknown`.
         log_err "cannot determine the topology mode from the NADs"
         log_err "  (looked for $NAD_GNB_N2 in $NS_RAN and $NAD_AMF_N2 in $NS_CORE)"
-        log_err "  if the plane is on the pod network instead, service/$CORE_N2_SVC in"
-        log_err "  $NS_CORE must exist — without it the NAD list is simply unreadable;"
+        log_err "  if those NADs exist, this step lacks permission to read them —"
         log_err "  see the net-attach-def rule in argo/rbac.yaml"
         echo "$V_UNKNOWN"
         return
