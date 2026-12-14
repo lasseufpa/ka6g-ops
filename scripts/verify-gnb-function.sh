@@ -60,66 +60,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 #   runs they always look "set", and every function would be probed through the
 #   monolithic container name — which fails the exec and reports `unknown`.
 GNB_FUNCTION="${GNB_FUNCTION:-}"
-GNB_ROLE_GIVEN="${GNB_ROLE:-}"
 
-# _gnb_function_select — resolve GNB_FUNCTION into the Deployment, container and
-# log path this function has.
+# The role -> Deployment/container/log mapping lives in lib.sh
+# (`_gnb_function_select`), which resolves GNB_FUNCTION for EVERY gate, not just
+# this one -- verify-mininet.sh and verify-ric.sh need the same mapping and only
+# saw the monolithic default while it lived here.
 #
-# Called at every gate run, not once at source time: remediate.sh --auto loops
-# over the functions in one process, and the expectations (container name, log
-# file, SCTP role) differ per function.
-_gnb_function_select() {
-    local role="${GNB_FUNCTION:-}"
-    GNB_CONTAINER_NAME="${GNB_FUNCTION_CONTAINER:-}"
-    GNB_LOG_FILE="${GNB_FUNCTION_LOG:-}"
-
-    if [ -n "$role" ]; then
-        GNB_DEPLOY="${role%%:*}"
-        role="${role##*:}"
-    fi
-    GNB_ROLE="${role:-${GNB_ROLE_GIVEN:-monolithic}}"
-
-    case "$GNB_ROLE" in
-        monolithic)
-            : "${GNB_CONTAINER_NAME:=ocudu-gnb}"
-            : "${GNB_LOG_FILE:=/var/log/ocudu/gnb.log}"
-            ;;
-        cu_cp|cu-cp)
-            GNB_ROLE=cu_cp
-            : "${GNB_CONTAINER_NAME:=ocudu-cu-cp}"
-            : "${GNB_LOG_FILE:=/var/log/ocudu/cu_cp.log}"
-            ;;
-        cu_up|cu-up)
-            GNB_ROLE=cu_up
-            : "${GNB_CONTAINER_NAME:=ocudu-cu-up}"
-            : "${GNB_LOG_FILE:=/var/log/ocudu/cu_up.log}"
-            ;;
-        du)
-            : "${GNB_CONTAINER_NAME:=ocudu-du}"
-            # The DU starts a fresh directory per process start and keeps a
-            # `current` symlink to it, so the path is resolved at run time.
-            # "auto" is a sentinel, not a path: an EMPTY value would be replaced
-            # by lib.sh's monolithic default (/var/log/ocudu/gnb.log), which does
-            # not exist in a split DU image.
-            : "${GNB_LOG_FILE:=auto}"
-            ;;
-        *)
-            printf 'verify-gnb-function: unknown role "%s" in GNB_FUNCTION="%s" ' "$GNB_ROLE" "$GNB_FUNCTION" >&2
-            printf '(monolithic|cu_cp|cu_up|du)\n' >&2
-            return 1
-            ;;
-    esac
-    : "${GNB_DEPLOY:=ocudu-gnb}"
-    # Exported so lib.sh's helpers (find_pod, gnb_sctp_peers, pod_container_signals)
-    # address THIS function rather than the monolithic release.
-    export GNB_DEPLOY GNB_ROLE GNB_CONTAINER_NAME GNB_LOG_FILE
-    return 0
-}
-
-# Resolve once before lib.sh is sourced: lib.sh applies its own defaults with
-# `:-`, and its GNB_DEPLOY default is the monolithic release name.
-_gnb_function_select || exit 2
-
 # shellcheck source=lib.sh
 . "${SCRIPT_DIR}/lib.sh"
 # shellcheck source=verify-core.sh

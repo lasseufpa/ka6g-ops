@@ -39,6 +39,21 @@ only covers its own hop.
 The gates below check that chain from the **authoritative side** at each step,
 and the first failing gate names the remediation.
 
+**Which gNB does a gate look at?** `GNB_FUNCTION="<deploy>:<role>"` (roles
+`monolithic`, `cu_cp`, `cu_up`, `du`), resolved once in `lib.sh` so that *every*
+gate follows the function under test — not only `verify-gnb-function.sh`. The
+loop already passes it per function; by hand:
+
+```bash
+GNB_FUNCTION=gnb1-cu-up:cu_up ./scripts/verify-mininet.sh   # transport, from the CU-UP (owns N3)
+GNB_FUNCTION=gnb1-cu-cp:cu_cp ./scripts/verify-ric.sh       # E2 corroboration from the CU-CP log
+./scripts/verify-ric.sh                                     # monolithic default (ocudu-gnb)
+```
+
+Without it every gate assumes the monolithic release name, which on a split
+degrades `verify-mininet.sh` to `skipped` ("the gNB pod is not Running") and
+strips `verify-ric.sh` of its gNB-side corroboration.
+
 For the split OCUDU deployment, `verify-ric.sh` requires the CU-CP, CU-UP, and
 DU inventory prefixes (`gnb_*`, `gnbc_*`, and `gnbd_*`) each to have a
 `CONNECTED` match in e2mgr; inventory IDs may change without changing the

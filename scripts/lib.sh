@@ -104,6 +104,82 @@ GNB_E2_FAIL_REGEX="${GNB_E2_FAIL_REGEX:-Failed to connect to Near-RT-RIC|E2 Setu
 # never converges, so gate:gnb-crash is deliberately NOT auto-remediated.
 GNB_CRASH_REGEX="${GNB_CRASH_REGEX:-(was not expected|Run with --help|terminate called|Segmentation fault|\[FATAL\]|Config file not found|unknown option)}"
 
+# ---------------------------------------------------------------------------
+# One gNB, or three? A CU/DU split is three Deployments that each own a different
+# set of planes, so a gate that hardcodes the monolithic release name answers a
+# question nobody asked: verify-mininet.sh reported "the gNB pod is not Running"
+# and skipped, and verify-ric.sh lost its corroboration, on a perfectly healthy
+# split (2026-12-12).
+#
+# The loop already passes "<deploy>:<role>" through GNB_FUNCTION for every gate
+# it runs, so resolving it here — once, in the file every gate sources — is what
+# makes *all* of them follow the function under test instead of only
+# verify-gnb-function.sh. Explicit GNB_DEPLOY / GNB_CONTAINER_NAME / GNB_LOG_FILE
+# still win, because this only fills what the caller left unset.
+# ---------------------------------------------------------------------------
+GNB_FUNCTION="${GNB_FUNCTION:-}"
+# Under `set -u` every gate may read GNB_ROLE, so it always has a value. A
+# caller that named a role (GNB_ROLE=cu_up, no GNB_FUNCTION) keeps it as the
+# override -- `GNB_ROLE_GIVEN` is "did anybody ask for a specific role?".
+GNB_ROLE_GIVEN="${GNB_ROLE_GIVEN:-${GNB_ROLE:-}}"
+GNB_ROLE="${GNB_ROLE:-monolithic}"
+
+# _gnb_function_select — resolve GNB_FUNCTION into the Deployment, container and
+# log path this function has.
+#
+# Called at every gate run, not once at source time: remediate.sh --auto loops
+# over the functions in one process, and the expectations (container name, log
+# file) differ per function.
+_gnb_function_select() {
+    local role="${GNB_FUNCTION:-}"
+    GNB_CONTAINER_NAME="${GNB_FUNCTION_CONTAINER:-}"
+    GNB_LOG_FILE="${GNB_FUNCTION_LOG:-}"
+
+    if [ -n "$role" ]; then
+        GNB_DEPLOY="${role%%:*}"
+        role="${role##*:}"
+    fi
+    GNB_ROLE="${role:-${GNB_ROLE_GIVEN:-monolithic}}"
+
+    case "$GNB_ROLE" in
+        monolithic)
+            : "${GNB_CONTAINER_NAME:=ocudu-gnb}"
+            : "${GNB_LOG_FILE:=/var/log/ocudu/gnb.log}"
+            ;;
+        cu_cp|cu-cp)
+            GNB_ROLE=cu_cp
+            : "${GNB_CONTAINER_NAME:=ocudu-cu-cp}"
+            : "${GNB_LOG_FILE:=/var/log/ocudu/cu_cp.log}"
+            ;;
+        cu_up|cu-up)
+            GNB_ROLE=cu_up
+            : "${GNB_CONTAINER_NAME:=ocudu-cu-up}"
+            : "${GNB_LOG_FILE:=/var/log/ocudu/cu_up.log}"
+            ;;
+        du)
+            : "${GNB_CONTAINER_NAME:=ocudu-du}"
+            # The DU starts a fresh directory per process start and keeps a
+            # `current` symlink to it, so the path is resolved at run time.
+            # "auto" is a sentinel, not a path: an EMPTY value would be replaced
+            # by the monolithic default below, which does not exist in a split
+            # DU image.
+            : "${GNB_LOG_FILE:=auto}"
+            ;;
+        *)
+            printf 'gnb function: unknown role "%s" in GNB_FUNCTION="%s" ' \
+                "$GNB_ROLE" "$GNB_FUNCTION" >&2
+            printf '(monolithic|cu_cp|cu_up|du)\n' >&2
+            return 1
+            ;;
+    esac
+    export GNB_DEPLOY GNB_ROLE GNB_CONTAINER_NAME GNB_LOG_FILE
+    return 0
+}
+
+if [ -n "$GNB_FUNCTION" ] || [ -n "$GNB_ROLE_GIVEN" ]; then
+    _gnb_function_select || exit 2
+fi
+
 # Container names in the OCUDU pod. The gNB and the O1 adapter are separated by
 # name because they fail for completely different reasons, and during O1
 # adaptation work the adapter crash-looping is an expected state rather than a
