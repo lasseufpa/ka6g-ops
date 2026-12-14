@@ -158,6 +158,7 @@ ops/
 │   ├── verify-core.sh              # gate: 5G core N2/N3 present
 │   ├── verify-ric.sh               # gates: e2term / e2mgr / sdl / submgr
 │   ├── verify-gnb.sh               # gates: gNB pod, N2 attach, E2 setup
+│   ├── verify-ptp.sh               # gate: host linuxptp sync locked (O-RU)
 │   ├── verify-ueransim.sh          # gate: simulated RAN (UERANSIM fleet), conditional
 │   ├── verify-mininet.sh           # gate: emulated transport (OVS + ONOS), conditional
 │   ├── verify-influx.sh            # gate: InfluxDB write path (the xApp's target)
@@ -198,6 +199,13 @@ gate:gnb-crash   # the gNB fails to START (bad CLI arg / config) — never auto-
 gate:o1-adapter  # a sidecar in the OCUDU pod fails to start — never auto-remediated
 gate:gnb-n2      # no satisfactory N2 attach to the AMF
 gate:gnb-e2      # the gNB does not report an accepted E2 setup
+gate:ptp         # host linuxptp is missing, not ready, or not locked (SLAVE/MASTER,
+                 # offset within limit); an unlocked clock makes the O-RU lose sync
+                 # and often shows up first as gate:ru — never restart the gNB for it
+gate:ru          # the DU/CU are healthy but the O-RU is not delivering uplink OFH
+                 # User-Plane (missed incoming User-Plane messages); check the node
+                 # linuxptp pod first, then RU PTP sync with `show oru-status` /
+                 # `show sync-trace`
 gate:core-n2     # the 5G core cannot serve the RAN
 gate:core-sbi    # the AMF cannot reach the SMF: it dials an address no pod holds
                  # (an NF was recreated and got a new pod IP; the peer cached the old one)
@@ -992,6 +1000,8 @@ human (no automated action for that gate, or the budget is spent).
 | Gate | Action | Why |
 | --- | --- | --- |
 | `gate:gnb-n2`, `gate:gnb-e2` | restart the gNB | Leaf: nobody caches its state. |
+| `gate:ru` | **never** (no fix/settle step runs) | The DU/CU-CP/CU-UP are healthy; the O-RU is not delivering uplink User-Plane (OFH missing messages, typically local linuxptp/RU PTP sync lost). Restarting the gNB cannot fix the radio. |
+| `gate:ptp`, `gate:ptp-deps` | **never** (report-only) | Host linuxptp is missing/unlocked or the linuxptp namespace RBAC is unreadable. Restarting the gNB/DU/CU cannot lock the node clock. |
 | `gate:core-n2` | restart AMF, UPF, **then** the gNB | Restarting the AMF drops NGAP, so the gNB must redo NG setup. |
 | `gate:core-sbi` | restart SMF, **then** AMF | Every NF gets a new pod IP when it is recreated, so whoever discovered it must be restarted after it (`run` waits for each rollout). The SMF is restarted too because the failure only proves the pointer, not which half moved. |
 | `gate:core-pfcp` | restart UPF, SMF, **then** AMF | Same defect one hop earlier: the SMF caches the UPF's pod IP, and a restarted SMF hands the AMF a new address of its own — hence the full chain, in dependency order. |

@@ -23,6 +23,8 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=verify-core.sh
 . "${SCRIPT_DIR}/verify-core.sh"
+# shellcheck source=verify-ptp.sh
+. "${SCRIPT_DIR}/verify-ptp.sh"
 # shellcheck source=verify-gnb.sh
 . "${SCRIPT_DIR}/verify-gnb.sh"
 # shellcheck source=verify-ric.sh
@@ -60,6 +62,14 @@ echo "namespaces: ran=$NS_RAN core=$NS_CORE tp-net=$NS_TP ricplt=$NS_RICPLT ricx
 echo >&2
 
 record "core"        "$(core_gate)"
+# PTP is the clock the O-RU locks to; only meaningful when the scenario has
+# PTP targets. Mirrors `ptpGate` in the WorkflowTemplate: enable it by hand
+# with PTP_GATE=1 or by passing the rendered PTP_TARGETS JSON.
+if [ "${PTP_GATE:-0}" = "1" ] || [ -n "${PTP_TARGETS:-}" ]; then
+    record "ptp"     "$(ptp_gate)"
+else
+    record "ptp"     "$V_SKIPPED"
+fi
 record "gnb"         "$(gnb_gate)"
 # After gnb: a simulated gNB that is not attached is usually a simulated gNB
 # that is not running, and the real-RAN line says so first.

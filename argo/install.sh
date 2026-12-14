@@ -59,9 +59,9 @@ if [ "$UNINSTALL" = "true" ]; then
     kubectl -n "$NS" delete workflowtemplate ka6g-ops --ignore-not-found
     kubectl -n "$NS" delete configmap ka6g-ops-scripts --ignore-not-found
 
-    # NOT `-n "$NS"` here. rbac.yaml holds namespaced objects in SIX namespaces:
+    # NOT `-n "$NS"` here. rbac.yaml holds namespaced objects in SEVEN namespaces:
     # the ServiceAccount in argo, plus a Role and a RoleBinding each in ran, core,
-    # tp-net, ricplt and ricxapp. With -n, kubectl rejects every object whose
+    # tp-net, ricplt, ricxapp and linuxptp. With -n, kubectl rejects every object whose
     # metadata.namespace differs — "the namespace from the provided object
     # \"tp-net\" does not match the namespace \"argo\"" — so this line silently
     # left all ten of them behind, and because this script runs under set -e it
@@ -74,7 +74,7 @@ if [ "$UNINSTALL" = "true" ]; then
     # exactly how it went unnoticed.
     say "verify the removal"
     leftover=0
-    for n in "$NS" ran core tp-net ricplt ricxapp; do
+    for n in "$NS" ran core tp-net ricplt ricxapp linuxptp; do
         found=$(kubectl -n "$n" get role,rolebinding,sa,configmap,workflowtemplate,cronworkflow \
             -o name 2>/dev/null | grep ka6g || true)
         if [ -n "$found" ]; then
@@ -85,7 +85,7 @@ if [ "$UNINSTALL" = "true" ]; then
     if [ "$leftover" = "1" ]; then
         printf 'WARNING: some ka6g objects survived — see the list above.\n' >&2
     else
-        printf 'all ka6g objects removed (argo, ran, core, tp-net, ricplt, ricxapp)\n'
+        printf 'all ka6g objects removed (argo, ran, core, tp-net, ricplt, ricxapp, linuxptp)\n'
     fi
 
     say "note: the argo-workflows CRDs are kept by crds.keep=true"

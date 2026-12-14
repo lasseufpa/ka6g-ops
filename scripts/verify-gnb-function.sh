@@ -37,7 +37,7 @@
 #
 # Verdict: healthy | gate:deps | gate:o1-adapter | gate:gnb-crash
 #          | gate:core-n2 | gate:gnb-n2 | gate:gnb-e1 | gate:gnb-f1c
-#          | gate:gnb-e2 | unknown
+#          | gate:gnb-e2 | gate:ru | unknown
 #
 # Standalone:
 #   GNB_FUNCTION=gnb1-cu-cp:cu_cp ./verify-gnb-function.sh
@@ -370,6 +370,25 @@ gnb_function_gate() {
     else
         log_warn "E2: SCTP up, but no 'E2 Setup procedure successful' in the log window."
         log_warn "    verify-ric.sh is the authority on whether the RIC accepted the node."
+    fi
+
+    # --- 4. the O-RU's uplink (roles with a DU radio log) -------------------
+    #
+    # A DU can be healthy towards CU-CP (F1-C) and the RIC (E2) while the O-RU
+    # stops sending uplink User-Plane samples. The DU logs the missing OFH
+    # messages; report this as an RU fault so remediation never restarts the
+    # DU/CU-CP/CU-UP for an unsynchronized radio.
+    if [ "$GNB_ROLE" = "du" ] || [ "$GNB_ROLE" = "monolithic" ]; then
+        local ru_misses
+        ru_misses=$(gnb_ru_ofh_miss_count)
+        if [ "${ru_misses:-0}" -gt 0 ]; then
+            log "OFH: $ru_misses missed incoming User-Plane message(s) in the recent log window"
+        fi
+        if gnb_ru_ofh_fault; then
+            gnb_ru_ofh_report
+            echo "$V_GATE_RU"
+            return
+        fi
     fi
 
     echo "$V_HEALTHY"

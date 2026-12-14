@@ -94,6 +94,16 @@ Checked in order; the **first failing gate** determines the action.
 | ❌ | — | — | — | `gate:gnb-*` / `gate:core-*` → gNB or core; **do not touch the RIC** |
 | pod absent | — | — | — | `gate:deps` → report only, never auto-remediate |
 
+`gate:ru` is a radio-path verdict, not a gNB restart verdict: the DU/CU-CP/CU-UP
+are healthy (F1-C/E2 associated), but the DU is missing uplink User-Plane samples
+from the O-RU (`Sector#0: missed incoming User-Plane uplink messages`). First
+check the gNB node's local linuxptp pod (`verify-ptp.sh` / `kubectl -n linuxptp
+get pods`): an unlocked host clock makes the O-RU lose sync without any gNB
+fault. If host PTP is healthy, check `show oru-status` / `show sync-trace` on
+the RU (expect `Sync State: SYNCHRONIZED`). The O-RU is external, so
+`remediate.sh` reports it as needs-a-human and never restarts the DU/CU. The
+same rule applies to `gate:ptp`: report-only, never restart the gNB.
+
 `gate:ccc*` sits one hop further down the same chain: CCC is a leaf like KPM, so
 `gate:ccc` / `gate:ccc-control` restart only the CCC Deployment. The remaining
 CCC verdicts (`discovery`, `ack`, `failure`) mean the request left the xApp and

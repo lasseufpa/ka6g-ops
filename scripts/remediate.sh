@@ -373,6 +373,40 @@ remediate() {
             run "$NS_RAN:deploy:$GNB_DEPLOY"
             ;;
 
+        # The DU/CU-CP/CU-UP are healthy; the O-RU is not delivering uplink
+        # User-Plane (missing OFH messages). Restarting a gNB function cannot
+        # fix an unsynchronized/absent O-RU and would only drop the cell.
+        gate:ru)
+            log_err "gate 'ru': the O-RU is not delivering uplink User-Plane to the DU."
+            log_err "  The DU/CU-CP/CU-UP are healthy — do NOT restart them for this."
+            log_err "  Check the gNB node's local PTP synchroniser FIRST (./verify-ptp.sh):"
+            log_err "    kubectl -n linuxptp get pods -o wide"
+            log_err "  An unlocked linuxptp pod makes the O-RU lose sync and produces these OFH misses."
+            log_err "  Then check the O-RU PTP sync and RF state:"
+            log_err "    show oru-status    # expect Sync State: SYNCHRONIZED"
+            log_err "    show sync-trace    # expect SYNCHRONIZED"
+            log_err "  A gNB restart cannot fix an unsynchronized/absent O-RU."
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        # Host PTP is a radio-clock fault, not a gNB fault. Restarting the
+        # gNB/DU/CU would only drop the cell and leave the clock unlocked.
+        gate:ptp)
+            log_err "gate 'ptp': the host linuxptp synchroniser is not healthy/locked."
+            log_err "  Do NOT restart the gNB/CU/DU for this — fix linuxptp on the node first."
+            log_err "  Check: kubectl -n ${PTP_NAMESPACE:-linuxptp} get pods -o wide"
+            log_err "  Run:   ./verify-ptp.sh"
+            log_err "  A CrashLoopBackOff is often a chart/image tag mismatch (chart 2.5.0 expects image v4.4_2.4.0)."
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
+        gate:ptp-deps)
+            log_err "gate 'ptp-deps': the linuxptp namespace could not be read."
+            log_err "That is an RBAC problem in the step pod, not a PTP runtime fault:"
+            log_err "  kubectl auth can-i list daemonsets -n linuxptp --as=system:serviceaccount:argo:ka6g-ops"
+            return $EXIT_NEEDS_HUMAN
+            ;;
+
         gate:xapp|gate:xapp-sub|gate:xapp-health)
             log "gate '$1': xApp is a leaf -> restart the xApp only"
             run "$NS_RICXAPP:deploy:$XAPP_DEPLOY"

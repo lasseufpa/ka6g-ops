@@ -104,6 +104,18 @@ GNB_E2_FAIL_REGEX="${GNB_E2_FAIL_REGEX:-Failed to connect to Near-RT-RIC|E2 Setu
 # never converges, so gate:gnb-crash is deliberately NOT auto-remediated.
 GNB_CRASH_REGEX="${GNB_CRASH_REGEX:-(was not expected|Run with --help|terminate called|Segmentation fault|\[FATAL\]|Config file not found|unknown option)}"
 
+# O-RU / fronthaul failure signature observed on the DU when the radio stopped
+# delivering uplink User-Plane samples to the DU (2026-12-14: O-RU reported
+# Sync State: NOT_SYNCHRONIZED, UEs reached PRACH/RAR but never Msg3):
+#   [OFH     ] [W] Sector#0: missed incoming User-Plane uplink messages for slot ...
+# A healthy DU logs none of these. Count only the recent tail of the bounded
+# log so old warnings do not mark a recovered RU as broken forever; one failed
+# Msg3 attempt produces several messages, so the default threshold requires
+# repeated failures rather than flagging a single transient miss.
+GNB_RU_OFH_MISS_REGEX="${GNB_RU_OFH_MISS_REGEX:-Sector#[0-9]+: missed incoming User-Plane (uplink|PRACH) messages}"
+GNB_RU_OFH_MISS_THRESHOLD="${GNB_RU_OFH_MISS_THRESHOLD:-20}"
+GNB_RU_OFH_MISS_WINDOW="${GNB_RU_OFH_MISS_WINDOW:-8000}"
+
 # ---------------------------------------------------------------------------
 # One gNB, or three? A CU/DU split is three Deployments that each own a different
 # set of planes, so a gate that hardcodes the monolithic release name answers a
@@ -412,6 +424,18 @@ SDL_SUBS_PATTERN="${SDL_SUBS_PATTERN:-"{submgr_e2SubsDb},*"}"
 V_HEALTHY="healthy"
 # shellcheck disable=SC2034
 V_GATE_DEPS="gate:deps"
+# The DU is healthy (F1-C/E2 up) but the O-RU is not delivering uplink OFH
+# User-Plane. Restarting the DU/CU cannot fix an unsynchronized/absent O-RU.
+# shellcheck disable=SC2034
+V_GATE_RU="gate:ru"
+# The host linuxptp synchroniser is missing, not ready, or not locked. This is
+# a radio-clock fault, not a gNB fault: restarting the DU/CU cannot fix it and
+# it commonly manifests as gate:ru because the O-RU loses sync without PTP.
+# shellcheck disable=SC2034
+V_GATE_PTP="gate:ptp"
+# The linuxptp namespace could not be read because of step-pod RBAC.
+# shellcheck disable=SC2034
+V_GATE_PTP_DEPS="gate:ptp-deps"
 # shellcheck disable=SC2034
 V_UNKNOWN="unknown"
 # InfluxDB layer (the KPM xApp's write target). Kept as tokens because
@@ -1274,6 +1298,55 @@ gnb_log_verdict() {
 # head+tail. The kernel's socket table has no such blind spot.
 gnb_log_grep() {
     gnb_log_lines | grep -nEi -- "$1" | tail -n20 >&2
+}
+
+# gnb_ru_ofh_miss_count — count recent OFH warnings that mean the O-RU stopped
+# delivering uplink User-Plane to the DU. Uses the already-cached bounded log
+# when the gate has one, and falls back to reading it on demand. A broken log
+# read yields 0 (never an RU failure on a missing measurement).
+gnb_ru_ofh_miss_count() {
+    local lines count
+    lines="${GNB_LOG_CACHE:-}"
+    if [ -z "$lines" ]; then
+        lines=$(gnb_log_lines)
+    fi
+    if [ -z "$lines" ]; then
+        printf '0\n'
+        return 0
+    fi
+    count=$(printf '%s\n' "$lines" |
+        tail -n "$GNB_RU_OFH_MISS_WINDOW" |
+        grep -cEi -- "$GNB_RU_OFH_MISS_REGEX" 2>/dev/null || true)
+    printf '%s\n' "${count:-0}"
+}
+
+# gnb_ru_ofh_fault — true when the recent DU log contains repeated OFH missing
+# User-Plane uplink/PRACH messages, i.e. the O-RU/fronthaul is not delivering
+# uplink samples even though the gNB functions themselves are healthy.
+gnb_ru_ofh_fault() {
+    local count
+    count=$(gnb_ru_ofh_miss_count)
+    [ "${count:-0}" -ge "$GNB_RU_OFH_MISS_THRESHOLD" ]
+}
+
+# gnb_ru_ofh_report — print the actionable RU-specific diagnosis and evidence.
+gnb_ru_ofh_report() {
+    local count lines
+    count=$(gnb_ru_ofh_miss_count)
+    log_err "O-RU/fronthaul problem: the DU is receiving no uplink User-Plane from the O-RU."
+    log_err "  $count 'missed incoming User-Plane ...' message(s) in the last $GNB_RU_OFH_MISS_WINDOW log lines (threshold $GNB_RU_OFH_MISS_THRESHOLD)."
+    log_err "  F1-C and E2 are healthy, so this is the O-RU/radio path — not the DU/CU-CP/CU-UP."
+    log_err "  Check the gNB node's local linuxptp synchroniser FIRST (./verify-ptp.sh):"
+    log_err "  kubectl -n linuxptp get pods -o wide"
+    log_err "  An unlocked/crash-looping linuxptp pod makes the O-RU lose sync and produces"
+    log_err "  these OFH misses even though the DU is healthy."
+    log_err "  Then check the O-RU: 'show oru-status' and 'show sync-trace'."
+    log_err "  Sync State must be SYNCHRONIZED (this failure matches NOT_SYNCHRONIZED)."
+    lines="${GNB_LOG_CACHE:-}"
+    if [ -n "$lines" ]; then
+        printf '%s\n' "$lines" | tail -n "$GNB_RU_OFH_MISS_WINDOW" |
+            grep -Ei -- "$GNB_RU_OFH_MISS_REGEX" | tail -n 5 >&2
+    fi
 }
 
 # gnb_sctp_peers — the raw `ss` SCTP output for the gNB, or non-zero if the

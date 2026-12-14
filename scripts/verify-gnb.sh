@@ -27,7 +27,7 @@
 # core is down must not be reported as a gNB fault.
 #
 # Verdict: healthy | gate:deps | gate:o1-adapter | gate:gnb-crash
-#          | gate:core-n2 | gate:gnb-n2 | gate:gnb-e2 | unknown
+#          | gate:core-n2 | gate:gnb-n2 | gate:gnb-e2 | gate:ru | unknown
 #
 # Standalone:  ./verify-gnb.sh
 # Composable:  . ./verify-gnb.sh && gnb_gate
@@ -243,6 +243,21 @@ gnb_gate() {
         log_warn "E2: SCTP up, but no 'E2 Setup procedure successful' in the bounded"
         log_warn "    log window. The RIC may have accepted an earlier setup —"
         log_warn "    verify-ric.sh is the authority on acceptance."
+    fi
+
+    # --- 4. the O-RU's uplink -----------------------------------------------
+    # The gNB can be healthy on N2/E2 while its O-RU stops delivering uplink
+    # User-Plane (OFH missing uplink warnings). Name the RU as the faulty party
+    # so this is not auto-remediated as a gNB restart.
+    local ru_misses
+    ru_misses=$(gnb_ru_ofh_miss_count)
+    if [ "${ru_misses:-0}" -gt 0 ]; then
+        log "OFH: $ru_misses missed incoming User-Plane message(s) in the recent log window"
+    fi
+    if gnb_ru_ofh_fault; then
+        gnb_ru_ofh_report
+        echo "$V_GATE_RU"
+        return
     fi
 
     echo "$V_HEALTHY"

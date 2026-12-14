@@ -2,8 +2,11 @@
 #
 # Five templates, with one rule that makes the whole thing readable:
 #
-#   gate            one check. NEVER fails the workflow — it reports a verdict
-#                   as an output parameter. This is what branching reads.
+#   gate            one check. Reports a verdict as an output parameter; the
+#                   only exception is report-only gate:ru (the O-RU, not the
+#                   DU/CU, is faulty), which exits 1 so the step itself is red
+#                   in the webview. gnb-unit's check sets continueOn: failed so
+#                   the flow still reaches assert-healthy.
 #   wait            the same check under retryStrategy. This is the "sometimes I
 #                   have to wait for it to work" mechanism. Marks the step
 #                   failed on exhaustion; every step that uses it sets
@@ -223,6 +226,20 @@ spec:
       # ---------------------------------------------------------------------
       - name: gnbAssertions
         value: '[]'
+      # ---------------------------------------------------------------------
+      # ptpGate / ptpTargets — host linuxptp synchronisers for O-RU radios.
+      #
+      # An O-RU needs its gNB node's linuxptp synchroniser locked before the
+      # radio can carry uplink.  When PTP falls out, the DU still reports F1-C
+      # and E2 healthy while the O-RU loses sync and the gNB gate reports
+      # gate:ru.  `runner render` sets ptpGate for every O-RU radio (OCUDU or
+      # OAI) and fills ptpTargets with one expected DaemonSet per declared PTP
+      # NIC, so the clock is checked every tick even if the PTP block is missing.
+      # ---------------------------------------------------------------------
+      - name: ptpGate
+        value: "false"
+      - name: ptpTargets
+        value: '[]'
 
   templates:
 
@@ -300,6 +317,13 @@ spec:
           - name: sim
             template: chain-sim
             when: "{{workflow.parameters.simGate}} == true"
+
+          # Host PTP is the clock the O-RU locks to. Guarded at the entry point
+          # like the other optional chains so a scenario without PTP never runs
+          # it or leaves a permanent red row.
+          - name: ptp
+            template: chain-ptp
+            when: "{{workflow.parameters.ptpGate}} == true"
 
           - name: influx
             template: chain-influx
@@ -411,6 +435,9 @@ spec:
           # is why the default is empty (the monolithic deployment).
           - name: gnbFunction
             default: ""
+          # Expected linuxptp DaemonSets, as JSON. Only verify-ptp.sh reads it.
+          - name: ptpTargets
+            default: "[]"
       outputs:
         parameters:
           - name: verdict
@@ -431,8 +458,16 @@ spec:
             rc=$?
             tail -n 120 /tmp/detail >/out/detail
             cat /tmp/detail >&2
-            echo "verdict=$(cat /out/verdict) rc=${rc}"
-            # Gates report, they do not fail. assert-healthy decides.
+            verdict=$(cat /out/verdict)
+            echo "verdict=$verdict rc=${rc}"
+            # Gates normally report, they do not fail: assert-healthy decides.
+            # gate:ru and gate:ptp are report-only (the O-RU or host clock, not
+            # the DU/CU, is faulty), so mark THIS step failed for the webview.
+            # The chains set continueOn: failed on this step so assert-healthy
+            # still runs and the summary output is kept.
+            case "$verdict" in
+              gate:ru|gate:ptp|gate:ptp-deps) exit 1 ;;
+            esac
             exit 0
         env:
           - name: NS_CORE
@@ -441,6 +476,8 @@ spec:
             value: "{{inputs.parameters.nsRan}}"
           - name: SIM_RELEASES
             value: "{{inputs.parameters.sims}}"
+          - name: PTP_TARGETS
+            value: "{{inputs.parameters.ptpTargets}}"
           - name: GNB_FUNCTION
             value: "{{inputs.parameters.gnbFunction}}"
         volumeMounts:
@@ -698,15 +735,21 @@ spec:
             # separately, and an entry is written as "<script>@<deploy>:<role>"
             # so the loop below can set GNB_FUNCTION for that one invocation.
             # One row for a monolithic gNB, three for a CU/DU split.
+            scripts="verify-core.sh"
+            # PTP before the gNB rows: an unlocked linuxptp pod makes the O-RU
+            # lose sync and the gNB gate report gate:ru, so naming PTP first
+            # keeps the summary pointed at the root cause.
+            if [ "{{workflow.parameters.ptpGate}}" = "true" ]; then
+              scripts="$scripts verify-ptp.sh"
+            fi
             if [ "{{workflow.parameters.gnbGate}}" = "true" ]; then
               gnb_rows=""
               for f in $(printf '%s' '{{workflow.parameters.gnbAssertions}}' | tr -d '[]" ' | tr ',' '\n'); do
                 [ -n "$f" ] && gnb_rows="$gnb_rows verify-gnb-function.sh@$f"
               done
-              scripts="verify-core.sh$gnb_rows verify-ric.sh verify-influx.sh verify-xapp.sh"
-            else
-              scripts="verify-core.sh verify-ric.sh verify-influx.sh verify-xapp.sh"
+              scripts="$scripts$gnb_rows"
             fi
+            scripts="$scripts verify-ric.sh verify-influx.sh verify-xapp.sh"
             # NORI is an optional radio: checked only when the scenario has one,
             # and placed after the RIC because a simulator that cannot reach
             # E2Term is a secondary symptom of a RIC that is not there.
@@ -735,6 +778,7 @@ spec:
               attempt=$((attempt + 1))
               rc=0
               failing=""
+              report_only=0
               : >/out/summary
               echo "final verification attempt ${attempt}/${max_attempts} — checking:${scripts}" | tee -a /out/summary
               if [ -s /tmp/remediation-detail ]; then
@@ -763,6 +807,11 @@ spec:
                 fi
                 case "$v" in
                   healthy|skipped) ;;
+                  # gate:ru and gate:ptp are report-only: no restart can fix an
+                  # unsynchronized O-RU or an unlocked host PTP clock, so do not
+                  # burn the retry budget until the workflow deadline swallows
+                  # the summary and the message.
+                  gate:ru|gate:ptp|gate:ptp-deps) rc=1; failing="$failing $s"; report_only=1 ;;
                   *) rc=1; failing="$failing $s" ;;
                 esac
               done
@@ -775,6 +824,14 @@ spec:
                 MIN_RESTART_INTERVAL="{{workflow.parameters.cooldown}}" \
                   bash /scripts/remediate.sh --auto >/tmp/remediation-detail 2>&1 || true
                 remediated=1
+              fi
+              if [ "$report_only" -eq 1 ]; then
+                if [ -s /tmp/remediation-detail ]; then
+                  cat /tmp/remediation-detail | tee -a /out/summary
+                fi
+                echo "REPORT-ONLY failure: ${failing# } is not fixed by a restart — this needs a human." | tee -a /out/summary
+                echo "No gNB/CU/DU restart was attempted; the gate detail above names the faulty layer." | tee -a /out/summary
+                exit 1
               fi
               if [ "$attempt" -ge "$max_attempts" ]; then
                 echo "STILL UNHEALTHY after remediation — this needs a human." | tee -a /out/summary
@@ -801,6 +858,12 @@ spec:
             value: "{{inputs.parameters.nsRan}}"
           - name: SIM_RELEASES
             value: "{{inputs.parameters.sims}}"
+          - name: PTP_TARGETS
+            value: "{{workflow.parameters.ptpTargets}}"
+          # Without this, --auto falls back to the monolithic Deployment name
+          # and reports gate:deps on a split gNB (observed 2026-12-14).
+          - name: GNB_FUNCTIONS
+            value: "{{workflow.parameters.gnbAssertions}}"
         volumeMounts:
           - {name: scripts, mountPath: /scripts, readOnly: true}
           - {name: out, mountPath: /out}
@@ -964,6 +1027,10 @@ spec:
       steps:
         - - name: check
             template: gate
+            # gate:ru exits 1 so this node is visibly failed in the webview;
+            # keep the flow moving to assert-healthy/summary for report-only.
+            continueOn:
+              failed: true
             arguments:
               parameters:
                 - {name: script, value: verify-gnb-function.sh}
@@ -973,7 +1040,7 @@ spec:
 
         - - name: fix
             template: remediate
-            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter'"
+            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:ru'"
             arguments:
               parameters:
                 - {name: gnbFunction, value: "{{inputs.parameters.gnbFunction}}"}
@@ -983,7 +1050,7 @@ spec:
 
         - - name: settle
             template: wait
-            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter'"
+            when: "'{{steps.check.outputs.parameters.verdict}}' != 'healthy' && '{{steps.check.outputs.parameters.verdict}}' != 'skipped' && '{{steps.check.outputs.parameters.verdict}}' != 'unknown' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:deps' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:gnb-crash' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:o1-adapter' && '{{steps.check.outputs.parameters.verdict}}' != 'gate:ru'"
             continueOn:
               failed: true
             arguments:
@@ -1013,6 +1080,27 @@ spec:
                 - {name: nsRan, value: "{{inputs.parameters.nsRan}}"}
                 - {name: sims, value: "{{workflow.parameters.sims}}"}
                 - {name: gnbAssertions, value: "{{workflow.parameters.gnbAssertions}}"}
+
+    # -----------------------------------------------------------------------
+    # chain-ptp — the host linuxptp synchronisers, when the scenario has an
+    # O-RU radio. SINGLETON: one DaemonSet per radio node, judged once.
+    #
+    # PTP failures are report-only: restarting the gNB/CU/DU cannot lock the
+    # node clock (assert-healthy exits with the PTP summary and the loop never
+    # restarts the radio for this).
+    # -----------------------------------------------------------------------
+    - name: chain-ptp
+      steps:
+        - - name: check-ptp
+            template: gate
+            # gate:ptp exits 1 so the node is visibly failed in the webview;
+            # continueOn keeps assert-healthy/summary reachable.
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - {name: script, value: verify-ptp.sh}
+                - {name: ptpTargets, value: "{{workflow.parameters.ptpTargets}}"}
 
     # -----------------------------------------------------------------------
     # chain-nori — the ns-3 simulator (NORI), an OPTIONAL radio.  SINGLETON.
