@@ -1174,5 +1174,5 @@ These are real gaps, all deliberate for an initial version:
    in the step pod logs. Nothing is archived.
 4. **Deployment is not orchestrated.** This supervises a running testbed. Ordered
    bring-up via the same templates is a natural next step, not done here.
-5. **No license chosen yet.** Add `SPDX-License-Identifier` headers once the
-   repo has one.
+5. **No SPDX headers yet.** The repo is Apache-2.0 (see `LICENSE`), but source
+   files do not carry `SPDX-License-Identifier` headers.
