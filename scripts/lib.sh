@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for the ka6g-testbed ops scripts.
+# Shared helpers for the ka6g-openran ops scripts.
 #
 # OUTPUT CONTRACT — do not break it, the Argo templates depend on it:
 #   stdout     exactly one verdict token, and nothing else

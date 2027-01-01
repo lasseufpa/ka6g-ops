@@ -57,7 +57,7 @@ record() {
     esac
 }
 
-echo "=== ka6g-testbed gate summary ===" >&2
+echo "=== ka6g-openran gate summary ===" >&2
 echo "namespaces: ran=$NS_RAN core=$NS_CORE tp-net=$NS_TP ricplt=$NS_RICPLT ricxapp=$NS_RICXAPP influx=$NS_DB" >&2
 echo >&2
 

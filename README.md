@@ -1,4 +1,4 @@
-# ka6g-testbed ops
+# ka6g-openran ops
 
 Runtime supervision for the ka6g testbed: **verify gates** that check whether each
 layer is *actually working* (not merely `Running`), and an ordered, gated
